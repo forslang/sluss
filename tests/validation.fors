@@ -146,9 +146,9 @@ test "a Query struct's fields are the route's parameters in the document, with t
   sluss.app(none) >> sluss.get("/owners/:owner/items", listing) >> sluss.openapi("Items", "1") -> doc
   doc >> at(["paths", r"/owners/{owner}/items", "get", "parameters"]) -> parameters
   parameters >> assert_eq("["
-    ++ "\{\"in\":\"query\",\"name\":\"limit\",\"required\":false,\"schema\":\{\"format\":\"int64\",\"maximum\":100,\"minimum\":1,\"type\":\"integer\"}},"
-    ++ "\{\"in\":\"query\",\"name\":\"page\",\"required\":false,\"schema\":\{\"format\":\"int64\",\"minimum\":1,\"type\":\"integer\"}},"
-    ++ "\{\"in\":\"query\",\"name\":\"search\",\"required\":false,\"schema\":\{\"anyOf\":[\{\"type\":\"string\"},\{\"type\":\"null\"}],\"minLength\":2}},"
+    ++ "\{\"in\":\"query\",\"name\":\"limit\",\"required\":false,\"schema\":\{\"default\":20,\"format\":\"int64\",\"maximum\":100,\"minimum\":1,\"type\":\"integer\"}},"
+    ++ "\{\"in\":\"query\",\"name\":\"page\",\"required\":false,\"schema\":\{\"default\":1,\"format\":\"int64\",\"minimum\":1,\"type\":\"integer\"}},"
+    ++ "\{\"in\":\"query\",\"name\":\"search\",\"required\":false,\"schema\":\{\"minLength\":2,\"type\":\"string\"}},"
     ++ "\{\"in\":\"path\",\"name\":\"owner\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}}]")
   doc >> at(["components", "schemas", "Paging"]) >> assert_eq("-")
   doc >> at(["paths", r"/owners/{owner}/items", "get", "responses", "422", "description"])

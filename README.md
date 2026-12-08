@@ -188,7 +188,8 @@ fn list_items(paging: Paging, store: Store): [Item] { … paging.limit … }
 ```
 
 `?limit=500` is a 422 (`"the query has a problem"`, its path `limit`), `?limit=many` a 400. In
-the OpenAPI document each field is a parameter of its own, with its rules. A Query struct's
+the OpenAPI document each field is a parameter of its own, with its rules and its default. A
+field left out is missing, not null, so an optional one is described by its type alone. A Query struct's
 fields are ints, floats, text or bools, optional or not; anything else is a compile error.
 
 ## Serving
@@ -211,7 +212,8 @@ included).
 `app >> sluss.with_docs("/docs")` serves a page showing the document with
 [Scalar](https://scalar.com)'s API reference, where each route can be tried out. The page
 loads Scalar from jsDelivr, so the browser needs to reach it. It shows the document
-`with_openapi` serves, or, without one, a document served at `/docs/openapi.json`.
+`with_openapi` serves, or, without one, a document served at `/docs/openapi.json`. Both are
+served with `cache-control: no-cache`, so a restarted server's document is the one shown.
 
 Types inside others (a field's type, a list's items, a case's values) are components too,
 all the way down. `std.time`'s types are described as the JSON they write: a `Timestamp` as a
@@ -249,8 +251,9 @@ The rest of what it can say: `status` is the status it succeeds with when it set
 (`@sluss.Doc(status: 201)` beside `sluss.with_status(201)`; 204 for `none` and 200 otherwise),
 `responses` adds answers sluss can't see, each a status with what it means, answered as a
 problem (`responses: [403: "the key can't do this"]`, from a `FromRequest`), and `tags` gives
-the route tags beside its group's, for a route outside any group. A success is described by
-its status's reason: "OK", "Created", "No Content".
+the route tags beside its group's, for a route outside any group. A response is described by
+its status's reason ("OK", "Created", "No Content"), an error with the cases answered with it:
+"Not Found (not_found)".
 
 ## Route groups
 

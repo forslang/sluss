@@ -236,6 +236,8 @@ pub struct ParamInfo {
   required: bool
   # what its struct's validation rules check (a Query struct's fields)
   constraints: [validation.Constraint] = []
+  # its default when left out (a Query struct's field with one)
+  default: std.json.Json? = none
 }
 
 # A response a route can give: its status ("200", or "default"), what it
@@ -243,6 +245,8 @@ pub struct ParamInfo {
 pub struct ResponseInfo {
   status: string
   description: string
+  # the case of the handler's error enum it is, by its JSON name
+  case: string? = none
   type_name: string? = none
   # an error, answered as a problem holding it
   problem: bool = false
@@ -372,6 +376,7 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
           type_name: reflect.name(f.type),
           required: place == "path" || (!reflect.has_default(f) && !reflect.is_optional(f.type)),
           constraints: constraints >> for (path, c) { if path == f.name { c } },
+          default: if reflect.has_default(f) && !reflect.is_optional(f.type) { reflect.default(f) >> std.json.to_json } else { none },
         )
       }
     } else reflect.kind(p.type) == "struct" {
@@ -427,9 +432,11 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
       reflect.cases(failure) >> for c {
         if shown >> has(c.name) {
           reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+          reflect.make(c, fn(_v) { none }) >> status -> code
           ResponseInfo(
-            status: "{reflect.make(c, fn(_v) { none }) >> status}",
-            description: key.name ?? std.json.styled(c.name, names.cases),
+            status: "{code}",
+            description: code >> title,
+            case: key.name ?? std.json.styled(c.name, names.cases),
             type_name: reflect.name(failure),
             problem: true,
           )
@@ -745,11 +752,22 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
   operation.params -> params
   operation.responses -> responses
   params >> std.lists.filter(fn(p) { p.place != "body" }) >> for p {
+    # a parameter left out is missing, not null
+    if p.type_name >> strings.ends_with("?") { p.type_name >> slice(0..(p.type_name >> length) - 1) } else { p.type_name } -> shown
+    shown >> schema_of(described) >> constrained(p.constraints) -> schema
+    if p.default -> given {
+      schema >> match {
+        Object(fields) { Object(fields >> set("default", given)) }
+        _ { schema }
+      }
+    } else {
+      schema
+    } -> with_default
     std.json.object_of([
       ("name", Text(p.name)),
       ("in", Text(p.place)),
       ("required", Bool(p.required)),
-      ("schema", p.type_name >> schema_of(described) >> constrained(p.constraints)),
+      ("schema", with_default),
     ])
   } -> parameters
   params >> std.lists.find(fn(p) { p.place == "body" }) -> body
@@ -759,7 +777,14 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
   responses >> for r { by_status >> set(r.status, (by_status >> get_or(r.status, [])) >> push(r)) => by_status }
   by_status >> std.maps.entries >> for (status, all) {
     all >> std.lists.first ?? ResponseInfo(status: status, description: "") -> first
-    [("description", Text(all >> for r { r.description } >> strings.join(", ")))] ++
+    # the status's reason with the error cases answered with it
+    all >> for r { if r.case -> c { c } } -> cases
+    if cases != [] {
+      "{first.description} ({cases >> strings.join(", ")})"
+    } else {
+      all >> for r { r.description } >> strings.join(", ")
+    } -> said
+    [("description", Text(said))] ++
       (if first.headers != [:] {
       [("headers", first.headers >> std.maps.entries >> for (name, said) {
         (name, std.json.object_of([("description", Text(said)), ("schema", std.json.object_of([("type", Text("string"))]))]))
@@ -1015,11 +1040,14 @@ pub fn handler[S](app: App[S]): Handler {
   documents >> std.lists.first -> shown
   documents >> std.lists.fold(app.router, fn(router, wanted) {
     app >> openapi(wanted.title, wanted.version) -> document
-    router >> http.route("GET {wanted.path}", fn(_request) { document >> http.json })
+    # never kept by a browser: the document changes with the program
+    router >> http.route("GET {wanted.path}", fn(_request) { document >> http.json >> http.with_header("cache-control", "no-cache") })
   }) -> with_documents
   app.docs >> std.lists.fold(with_documents, fn(router, page) {
     if shown -> document {
-      router >> http.route("GET {page}", fn(_request) { docs_page(document.title, document.path) })
+      router >> http.route("GET {page}", fn(_request) {
+        docs_page(document.title, document.path) >> http.with_header("cache-control", "no-cache")
+      })
     } else {
       router
     }
@@ -1122,7 +1150,11 @@ fn respond[S, F](services: S, request: Request, comptime pattern: string, compti
         request >> read_query(p.type)?
       }
     } else reflect.kind(p.type) == "struct" {
-      if !reflect.implements(p.type, std.json.Jsonable) {
+      if type_name == reflect.name(S) {
+        reflect.compile_error(
+          "'{p.name}' is a {type_name}, what sluss.app was given, but handlers ask for the fields of what it's given: "
+          ++ "give it a struct holding the {type_name}, struct Services \{ db: {type_name} }")
+      } else !reflect.implements(p.type, std.json.Jsonable) {
         reflect.compile_error(
           "'{p.name}' is read from the body as JSON, so {type_name} must be Jsonable: struct {type_name}: json.Jsonable")
       }
