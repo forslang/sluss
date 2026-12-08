@@ -109,3 +109,32 @@ test "middleware wraps the app" {
 }
 
 fn fn_time(): string { "now" }
+
+struct Caller: json.Jsonable { name: string }
+
+impl sluss.FromRequest for Caller {
+  fn from_request(request: Request): Result[Caller, Response] {
+    request >> http.header("authorization") ?? return Err("sign in" >> http.text >> http.with_status(401)) -> token
+    if token != "Bearer ada" { return Err("who are you?" >> http.text >> http.with_status(403)) }
+    Ok(Caller(name: "Ada"))
+  }
+}
+
+fn me(caller: Caller, id: int): string { "{caller.name} asks for {id}" }
+
+fn ask_as(token: string?, target: string): string {
+  sluss.app(Services(store: Store(), clock: Clock()))
+    >> sluss.get("/me/:id", me)
+    >> sluss.handler -> app
+  http.request(http.Get, target) -> plain
+  if token -> given { plain with(headers: ["authorization": given]) } else { plain } -> request
+  request >> app -> response
+  response.body >> std.binary.to_text ?? "" -> body
+  "{response.status} {body}"
+}
+
+test "a FromRequest type is made from the request, its Err answered instead" {
+  ask_as("Bearer ada", "/me/7") >> assert_eq("200 \"Ada asks for 7\"")
+  ask_as(none, "/me/7") >> assert_eq("401 sign in")
+  ask_as("Bearer bob", "/me/7") >> assert_eq("403 who are you?")
+}

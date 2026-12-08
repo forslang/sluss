@@ -147,3 +147,21 @@ test "with_openapi may come anywhere in the flow" {
   response.body >> std.binary.to_text ?? "" >> json.parse ?? json.Null -> served
   served >> at(["paths", r"/items/{id}", "get", "operationId"]) >> assert_eq("\"item\"")
 }
+
+struct Caller: json.Jsonable { name: string }
+
+impl sluss.FromRequest for Caller {
+  fn from_request(_request: Request): Result[Caller, Response] { Ok(Caller(name: "Ada")) }
+}
+
+fn mine(caller: Caller, id: int): string { "{caller.name} {id}" }
+
+test "a value made from the request is no parameter or body" {
+  sluss.app(Services(store: Store()))
+    >> sluss.get("/mine/:id", mine)
+    >> sluss.openapi("Items", "2.0") -> doc
+  doc >> at(["paths", r"/mine/{id}", "get", "parameters"])
+    >> assert_eq("[\{\"in\":\"path\",\"name\":\"id\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}}]")
+  doc >> at(["paths", r"/mine/{id}", "get", "requestBody"]) >> assert_eq("-")
+  doc >> at(["components", "schemas", "Caller"]) >> assert_eq("-")
+}

@@ -19,6 +19,8 @@
 #   parameter for is a compile error at the route);
 # - a service, for one whose type is a field's type of the app's services
 #   struct (`db: Db`);
+# - a value made from the request, for one whose type implements
+#   `FromRequest` (`user: User`, from a token);
 # - a query parameter, for an `int`, `string`, `float` or `bool`, required,
 #   or none when absent if it is optional (`page: int?`);
 # - the body, read as JSON, for a struct.
@@ -46,6 +48,22 @@ use std.strings
 #     }
 pub trait Problem {
   fn status(problem: Self): int
+}
+
+# A value worked out from each request, such as the user a token names:
+# a handler taking one gets it, and its Err is the answer instead (a 401,
+# say), the handler not running.
+#
+#     impl sluss.FromRequest for User {
+#       fn from_request(request: http.Request): Result[User, http.Response] {
+#         request >> http.header("authorization") ?? return Err(http.text("sign in") >> http.with_status(401)) -> token
+#         …
+#       }
+#     }
+#
+#     fn me(user: User): User { user }
+pub trait FromRequest {
+  fn from_request(request: Request): Result[Self, Response]
 }
 
 # An API: its services (what handlers ask for by type), its routes, and the
@@ -163,7 +181,7 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     } else {
       []
     } -> services_of
-    if type_name == "Request" || services_of >> length > 0 {
+    if type_name == "Request" || services_of >> length > 0 || reflect.implements(p.type, FromRequest) {
       none
     } else "{pattern}/" >> strings.contains(":{p.name}/") || "{pattern}/" >> strings.contains("*{p.name}/") {
       ParamInfo(name: p.name, place: "path", type_name: type_name, required: true)
@@ -182,7 +200,8 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     } else {
       []
     } -> services_of
-    if reflect.kind(p.type) == "struct" && type_name != "Request" && services_of >> length == 0 {
+    if reflect.kind(p.type) == "struct" && type_name != "Request" && services_of >> length == 0 &&
+      !reflect.implements(p.type, FromRequest) {
       types_of(p.type, [])
     } else {
       []
@@ -573,6 +592,8 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
       }
     } else services_of >> length > 0 {
       services >> reflect.get(services_of >> std.lists.first)
+    } else reflect.implements(p.type, FromRequest) {
+      from_request(request)?
     } else type_name == "int" {
       request >> http.query_int(p.name)? ?? return Err(missing(p.name))
     } else type_name == "int?" {

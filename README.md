@@ -47,6 +47,7 @@ Each parameter is, in this order:
 | `request: http.Request` | the request itself |
 | named like a wildcard (`id` for `:id`, `path` for `*path`) | the route, an `int` or a `string` (400 when it isn't one) |
 | a type that is a field's type of the app's services (`db: Db`) | the services, given to `sluss.app` |
+| a type implementing `sluss.FromRequest` (`user: User`) | made from the request; its `Err` is the answer instead |
 | an `int`, `string`, `float` or `bool` | the query; required, or none when absent if optional (`page: int?`) |
 | a struct | the body, read as JSON (400 when it doesn't fit) |
 
@@ -63,6 +64,29 @@ error: the route /users/:idd has 'idd', but get_user has no parameter named so
 Mistakes in what a handler takes or gives are compile errors at the route too: a body type
 that isn't Jsonable, an error type without a `sluss.Problem` impl, a result that can't be
 answered as JSON.
+
+## Values made from the request
+
+A value worked out per request, such as the user a token names, is a type implementing
+`sluss.FromRequest`. Every handler taking one gets it, and when it can't be made its `Err` is
+the answer, without the handler running:
+
+```fors
+impl sluss.FromRequest for User {
+  fn from_request(request: http.Request): Result[User, http.Response] {
+    request >> http.header("authorization") ?? return Err("sign in" >> http.text >> http.with_status(401)) -> token
+    db.db >> sqlite.query_one("select id, name from users where token = ?", token) -> found: Result[User?, sqlite.SqlError]
+    found >> match {
+      Ok(user) { if user -> u { Ok(u) } else { Err("who are you?" >> http.text >> http.with_status(403)) } }
+      Err(_) { Err("the database failed" >> http.text >> http.with_status(500)) }
+    }
+  }
+}
+
+fn me(user: User): User { user }
+```
+
+Such a parameter is neither a query parameter nor the body in the OpenAPI document.
 
 ## Results
 
