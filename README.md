@@ -109,7 +109,7 @@ that takes more than the handler goes in a lambda:
 In your `fors.project`:
 
 ```fors
-dependencies: ["sluss": Dependency(git: "https://github.com/forslang/sluss", version: "0.1.5")],
+dependencies: ["sluss": Dependency(git: "https://github.com/forslang/sluss", version: "0.1.6")],
 ```
 
 then `use pkg.sluss`.
