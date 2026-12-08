@@ -154,6 +154,14 @@ pub struct Doc {
   errors: [string]? = none
   # the headers its answer has, each with what it says
   headers: [string: string] = [:]
+  # the status it answers with when it succeeds (when it sets one itself:
+  # sluss.with_status(201)); 204 for none, 200 otherwise
+  status: int? = none
+  # other answers it can give that sluss can't see (a FromRequest's 403),
+  # each a status with what it means, answered as a problem
+  responses: [int: string] = [:]
+  # the tags its route has in the document, beside its group's
+  tags: [string] = []
 }
 
 # A handler's answer with more than its value: another status than 200,
@@ -285,7 +293,7 @@ pub fn on[S, F](app: App[S], comptime method: string, comptime pattern: string, 
     params: described.params >> for p {
       if p.place == "query" && from_prefix >> has(p.name) { p with(place: "path", required: true) } else { p }
     },
-    tags: if app.tag -> tag { [tag] } else { [] },
+    tags: (if app.tag -> tag { [tag] } else { [] }) ++ described.tags,
   ) -> operation
   app with(
     router: app.router >> http.route("{method} {path}", fn(request) {
@@ -394,16 +402,15 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
   reflect.returns(handler) -> returned
   reflect.name(returned) -> returned_name
   if returned_name == "Response" {
-    [ResponseInfo(status: "default", description: "the handler's response", headers: doc.headers)]
+    [success(doc.status, "default", none, doc.headers)]
   } else returned_name == "none" {
-    [ResponseInfo(status: "204", description: "done", headers: doc.headers)]
+    [success(doc.status, "204", none, doc.headers)]
   } else returned_name == "Answer" {
-    [ResponseInfo(status: "200", description: "done", type_name: reflect.name(reflect.arguments(returned) >> std.lists.first),
-      headers: doc.headers)]
+    [success(doc.status, "200", reflect.name(reflect.arguments(returned) >> std.lists.first), doc.headers)]
   } else returned_name == "Result" {
     reflect.arguments(returned) -> parts
     parts >> last -> failure
-    parts >> std.lists.first -> success
+    parts >> std.lists.first -> succeeded
     if reflect.kind(failure) == "enum" && reflect.is_plain(failure) && reflect.implements(failure, Problem) {
       reflect.attribute(failure, std.json.Names) ?? std.json.Names() -> names
       reflect.cases(failure) >> for c { c.name } -> case_names
@@ -431,11 +438,24 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     } else {
       [ResponseInfo(status: "default", description: "an error", type_name: reflect.name(failure), problem: true)]
     } -> failures
-    if reflect.name(success) == "Answer" { reflect.arguments(success) >> std.lists.first } else { success } -> answered_type
-    [ResponseInfo(status: "200", description: "done", type_name: reflect.name(answered_type), headers: doc.headers)] ++ failures
+    reflect.name(succeeded) -> succeeded_name
+    if succeeded_name == "none" {
+      success(doc.status, "204", none, doc.headers)
+    } else succeeded_name == "Response" {
+      success(doc.status, "default", none, doc.headers)
+    } else succeeded_name == "Answer" {
+      success(doc.status, "200", reflect.name(reflect.arguments(succeeded) >> std.lists.first), doc.headers)
+    } else {
+      success(doc.status, "200", succeeded_name, doc.headers)
+    } -> succeeds
+    [succeeds] ++ failures
   } else {
-    [ResponseInfo(status: "200", description: "done", type_name: returned_name, headers: doc.headers)]
-  } -> answered
+    [success(doc.status, "200", returned_name, doc.headers)]
+  } -> succeeded_or_failed
+  doc.responses >> std.maps.entries >> for (code, said) {
+    ResponseInfo(status: "{code}", description: said, problem: true)
+  } -> others
+  succeeded_or_failed ++ others -> answered
 
   # a body with validation rules may break them
   reflect.parameters(handler) >> for p {
@@ -464,6 +484,19 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     params: params,
     responses: responses,
     types: body_types ++ result_types,
+    tags: doc.tags,
+  )
+}
+
+# A success answer for the document: the status the handler says it
+# answers with, or what its type gives, described by its reason.
+fn success(status: int?, fallback: string, type_name: string?, headers: [string: string]): ResponseInfo {
+  if status -> s { "{s}" } else { fallback } -> code
+  ResponseInfo(
+    status: code,
+    description: if code == "default" { "the handler's response" } else { code >> parse_int ?? 200 >> title },
+    type_name: type_name,
+    headers: headers,
   )
 }
 
@@ -476,6 +509,9 @@ fn types_of(comptime t: type, comptime seen: [string]): [TypeInfo] {
   seen ++ [name] -> inside
   if seen >> has(name) || name == "Request" || name == "Response" || name == "Json" {
     []
+  } else name == "Answer" && reflect.kind(t) == "struct" && reflect.arguments(t) >> length == 1 {
+    # sluss's Answer is answered as its value
+    types_of(reflect.arguments(t) >> std.lists.first, inside)
   } else reflect.kind(t) == "struct" && (name == "Timestamp" || name == "Duration") && reflect.fields(t) >> length == 1 ||
     reflect.kind(t) == "struct" && name == "Date" && reflect.fields(t) >> length == 3 ||
     reflect.kind(t) == "struct" && name == "Time" && reflect.fields(t) >> length == 4 ||
@@ -1123,6 +1159,8 @@ fn respond[S, F](services: S, request: Request, comptime pattern: string, compti
         reflect.compile_error(
           "'{reflect.name(handler)}' answers with {reflect.name(value_type)}, which must be Jsonable to be answered")
       }
+    } else ok_name == "none" || ok_name == "Response" {
+      # 204, or the response as it is
     } else !reflect.implements(parts >> std.lists.first, std.json.Jsonable) {
       reflect.compile_error("'{reflect.name(handler)}' succeeds with {ok_name}, which must be Jsonable to be answered")
     }
@@ -1136,6 +1174,16 @@ fn respond[S, F](services: S, request: Request, comptime pattern: string, compti
     if ok_name == "Answer" {
       result >> match {
         Ok(value) { Ok(value >> answered) }
+        Err(problem) { Err(problem >> problem_response) }
+      }
+    } else ok_name == "none" {
+      result >> match {
+        Ok(_) { Ok(Response(status: 204)) }
+        Err(problem) { Err(problem >> problem_response) }
+      }
+    } else ok_name == "Response" {
+      result >> match {
+        Ok(response) { Ok(response) }
         Err(problem) { Err(problem >> problem_response) }
       }
     } else {
@@ -1321,6 +1369,10 @@ fn as_problems(inner: Handler): Handler {
 # A status's reason phrase, a problem's title.
 fn title(status: int): string {
   status >> match {
+    200 { "OK" }
+    201 { "Created" }
+    202 { "Accepted" }
+    204 { "No Content" }
     400 { "Bad Request" }
     401 { "Unauthorized" }
     403 { "Forbidden" }
@@ -1338,7 +1390,7 @@ fn title(status: int): string {
     502 { "Bad Gateway" }
     503 { "Service Unavailable" }
     504 { "Gateway Timeout" }
-    _ { if status < 500 { "Client Error" } else { "Server Error" } }
+    _ { if status < 300 { "Success" } else status < 500 { "Client Error" } else { "Server Error" } }
   }
 }
 

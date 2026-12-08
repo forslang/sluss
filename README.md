@@ -95,7 +95,7 @@ Such a parameter is neither a query parameter nor the body in the OpenAPI docume
 | --- | --- |
 | `http.Response` | as it is |
 | `none` | 204 |
-| `Result[T, E]` | `Ok` as below; `Err` as a problem with `E`'s `sluss.Problem` status, the error under `error` |
+| `Result[T, E]` | `Ok` as its value alone would be (`none` is 204, a `Response` as it is); `Err` as a problem with `E`'s `sluss.Problem` status, the error under `error` |
 | `sluss.Answer[T]` | its value as JSON, with its status (200 unless set) and headers |
 | anything else Jsonable | 200 with JSON |
 
@@ -244,6 +244,13 @@ what it says:
 @sluss.Doc(errors: ["NotFound"], headers: ["x-total-count": "how many items there are in all"])
 fn list_items(paging: Paging, store: Store): Result[sluss.Answer[[Item]], ApiError] { … }
 ```
+
+The rest of what it can say: `status` is the status it succeeds with when it sets one itself
+(`@sluss.Doc(status: 201)` beside `sluss.with_status(201)`; 204 for `none` and 200 otherwise),
+`responses` adds answers sluss can't see, each a status with what it means, answered as a
+problem (`responses: [403: "the key can't do this"]`, from a `FromRequest`), and `tags` gives
+the route tags beside its group's, for a route outside any group. A success is described by
+its status's reason: "OK", "Created", "No Content".
 
 ## Route groups
 

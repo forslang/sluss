@@ -87,7 +87,7 @@ test "results are described by their types" {
   document() -> doc
   doc >> at(["paths", "/items", "get", "responses", "200", "content", "application/json", "schema"])
     >> assert_eq("\{\"items\":\{\"$ref\":\"#/components/schemas/Item\"},\"type\":\"array\"}")
-  doc >> at(["paths", r"/items/{id}", "delete", "responses", "204", "description"]) >> assert_eq("\"done\"")
+  doc >> at(["paths", r"/items/{id}", "delete", "responses", "204", "description"]) >> assert_eq("\"No Content\"")
   doc >> at(["paths", "/raw", "get", "responses", "default", "description"]) >> assert_eq("\"the handler's response\"")
 }
 
@@ -312,4 +312,54 @@ test "an Answer is answered as its value, with its headers and status" {
 
 fn made(): sluss.Answer[Item] {
   Item(id: 2, name: "desk") >> sluss.answer >> sluss.with_status(201) >> sluss.with_header("Location", "/items/2")
+}
+
+fn forget(id: int, store: Store): Result[none, Failure] {
+  store.items >> get(id) ?? return Err(Missing) -> _found
+  Ok(none)
+}
+
+fn raw_result(id: int): Result[Response, Failure] {
+  if id == 0 { Err(Missing) } else { Ok(std.http.text("raw {id}") >> std.http.with_status(202)) }
+}
+
+test "a Result of none answers 204, and of a Response the response itself" {
+  sluss.app(Services(store: Store(items: [1: Item(id: 1, name: "lamp")])))
+    >> sluss.delete("/items/:id", forget)
+    >> sluss.get("/raw/:id", raw_result)
+    >> sluss.handler -> app
+  (std.http.request(std.http.Delete, "/items/1") >> app).status >> assert_eq(204)
+  (std.http.request(std.http.Delete, "/items/9") >> app).status >> assert_eq(404)
+  std.http.request(std.http.Get, "/raw/3") >> app -> response
+  response.status >> assert_eq(202)
+  response.body >> std.binary.to_text ?? "" >> assert_eq("raw 3")
+  (std.http.request(std.http.Get, "/raw/0") >> app).status >> assert_eq(404)
+  sluss.app(Services(store: Store())) >> sluss.delete("/items/:id", forget) >> sluss.get("/raw/:id", raw_result)
+    >> sluss.openapi("Items", "1") -> doc
+  doc >> at(["paths", r"/items/{id}", "delete", "responses", "204", "description"]) >> assert_eq("\"No Content\"")
+  doc >> at(["paths", r"/raw/{id}", "get", "responses", "default", "description"]) >> assert_eq("\"the handler's response\"")
+}
+
+@sluss.Doc(status: 201, responses: [403: "the key can't do this"], tags: ["making"])
+fn make_item(item: NewItem): sluss.Answer[Item] {
+  Item(id: 2, name: item.name) >> sluss.answer >> sluss.with_status(201)
+}
+
+fn another(): sluss.Answer[Owner] { Owner(name: "Ada") >> sluss.answer }
+
+test "a Doc's status, responses and tags, and no Answer among the schemas" {
+  sluss.app(none)
+    >> sluss.post("/items", make_item)
+    >> sluss.group("/owners", fn(owners) { owners >> sluss.get("/first", another) })
+    >> sluss.openapi("Items", "1") -> doc
+  doc >> at(["paths", "/items", "post", "responses", "201", "description"]) >> assert_eq("\"Created\"")
+  doc >> at(["paths", "/items", "post", "responses", "201", "content", "application/json", "schema"])
+    >> assert_eq("\{\"$ref\":\"#/components/schemas/Item\"}")
+  doc >> at(["paths", "/items", "post", "responses", "200"]) >> assert_eq("-")
+  doc >> at(["paths", "/items", "post", "responses", "403", "description"]) >> assert_eq("\"the key can't do this\"")
+  doc >> at(["paths", "/items", "post", "tags"]) >> assert_eq("[\"making\"]")
+  doc >> at(["paths", "/owners/first", "get", "tags"]) >> assert_eq("[\"owners\"]")
+  doc >> at(["components", "schemas", "Answer"]) >> assert_eq("-")
+  doc >> at(["components", "schemas", "Owner", "type"]) >> assert_eq("\"object\"")
+  doc >> at(["components", "schemas", "Item", "type"]) >> assert_eq("\"object\"")
 }
