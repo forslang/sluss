@@ -137,3 +137,13 @@ test "std.time's types are described as the JSON they write" {
   doc >> at(["components", "schemas", "Item", "properties", "created"])
     >> assert_eq("\{\"anyOf\":[\{\"$ref\":\"#/components/schemas/Timestamp\"},\{\"type\":\"null\"}]}")
 }
+
+test "with_openapi may come anywhere in the flow" {
+  sluss.app(Services(store: Store()))
+    >> sluss.with_openapi("/openapi.json", "Items", "2.0")
+    >> sluss.get("/items/:id", item)
+    >> sluss.handler -> app
+  std.http.request(std.http.Get, "/openapi.json") >> app -> response
+  response.body >> std.binary.to_text ?? "" >> json.parse ?? json.Null -> served
+  served >> at(["paths", r"/items/{id}", "get", "operationId"]) >> assert_eq("\"item\"")
+}

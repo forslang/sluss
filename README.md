@@ -83,7 +83,7 @@ elsewhere, as behind a proxy or in a container, give the address:
 
 The routes describe themselves: `app >> sluss.openapi("Users", "1.0")` gives an OpenAPI
 3.1 document as `Json`, and `app >> sluss.with_openapi("/openapi.json", "Users", "1.0")`
-serves it, describing the routes added before it. It holds each route's path parameters,
+serves it, describing every route wherever it stands in the flow. It holds each route's path parameters,
 query parameters (required unless optional), body, and responses: the `Ok` type, a 204
 for `none`, and for an `Err` whose type is a plain enum with a `sluss.Problem` impl, a
 response per case at its status. The structs and enums a route takes or gives are

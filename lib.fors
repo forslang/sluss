@@ -55,7 +55,11 @@ pub struct App[S] {
   router: http.Router = http.Router()
   wrappers: [fn(Handler): Handler] = []
   operations: [Operation] = []
+  documents: [OpenApi] = []
 }
+
+# Where to serve the OpenAPI document, and its title and version.
+pub struct OpenApi { path: string, title: string, version: string }
 
 # A route as OpenAPI describes it, worked out when the route is added.
 pub struct Operation {
@@ -324,10 +328,10 @@ pub fn openapi[S](app: App[S], title: string, version: string): Json {
 }
 
 # The API with its OpenAPI document served at the path (`"/openapi.json"`),
-# describing the routes added before it.
+# describing every route, wherever in the flow it is added: the document is
+# made once the app is served.
 pub fn with_openapi[S](app: App[S], path: string, title: string, version: string): App[S] {
-  app >> openapi(title, version) -> document
-  app with(router: app.router >> http.route("GET {path}", fn(_request) { document >> http.json }))
+  app with(documents: app.documents >> push(OpenApi(path: path, title: title, version: version)))
 }
 
 # `/users/:id` as OpenAPI writes it, `/users/{id}`.
@@ -508,7 +512,10 @@ pub fn wrap[S](app: App[S], middleware: fn(Handler): Handler): App[S] {
 
 # The API as a handler, for http.serve or to call in tests.
 pub fn handler[S](app: App[S]): Handler {
-  app.router >> http.handler -> inner
+  app.documents >> std.lists.fold(app.router, fn(router, wanted) {
+    app >> openapi(wanted.title, wanted.version) -> document
+    router >> http.route("GET {wanted.path}", fn(_request) { document >> http.json })
+  }) >> http.handler -> inner
   app.wrappers >> std.lists.reverse -> outermost_last
   inner -> mut wrapped
   outermost_last >> for middleware { wrapped >> middleware => wrapped }
