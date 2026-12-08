@@ -464,8 +464,8 @@ fn split_all(text: string, separator: string): [string] {
   parts >> push(text >> slice(start..(cs >> length)))
 }
 
-# The API with middleware around it (`http.logged`, `http.cors([…])`), the
-# first added outermost.
+# The API with middleware around it (`http.logged`, or
+# `fn(h) { h >> http.cors(["*"]) }`), the first added outermost.
 pub fn wrap[S](app: App[S], middleware: fn(Handler): Handler): App[S] {
   app with(wrappers: app.wrappers >> push(middleware))
 }

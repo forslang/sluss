@@ -97,9 +97,10 @@ can return.
 
 ## Middleware and tests
 
-`sluss.wrap` takes any `fn(http.Handler): http.Handler`, such as `http.logged` and
-`http.cors([…])`. `app >> sluss.handler` gives the API as an `http.Handler`, so a test
-calls it with `http.request(…)` and no server; see `tests/`.
+`sluss.wrap` takes any `fn(http.Handler): http.Handler`, such as `http.logged`. Middleware
+that takes more than the handler goes in a lambda:
+`sluss.wrap(fn(h) { h >> http.cors(["*"]) })`. `app >> sluss.handler` gives the API as an
+`http.Handler`, so a test calls it with `http.request(…)` and no server; see `tests/`.
 
 ## Using it
 
