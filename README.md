@@ -90,10 +90,10 @@ response per case at its status. The structs and enums a route takes or gives ar
 components, written as `json.Jsonable` writes them (`@json.Key` and `@json.Names`
 included).
 
-What it doesn't describe yet: a struct or enum met only inside another (a field's type) is
-an object with its name as title, not a reference; an enum whose cases hold values is an
-object with only its `type`; and an `Err` lists every case of its enum, not only those the
-handler can return.
+Types inside others (a field's type, a list's items, a case's values) are components too,
+all the way down. What it doesn't describe yet: an enum whose cases hold values is an object
+with only its `type`, and an `Err` lists every case of its enum, not only those the handler
+can return.
 
 ## Middleware and tests
 
@@ -106,7 +106,7 @@ calls it with `http.request(…)` and no server; see `tests/`.
 In your `fors.project`:
 
 ```fors
-dependencies: ["sluss": Dependency(git: "https://github.com/Sebbev/sluss", version: "0.1.3")],
+dependencies: ["sluss": Dependency(git: "https://github.com/Sebbev/sluss", version: "0.1.4")],
 ```
 
 then `use pkg.sluss`.

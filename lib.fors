@@ -165,8 +165,7 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     }
   } -> params
 
-  # the structs and enums the route reads or gives, one level into a
-  # Result's or list's type arguments
+  # the structs and enums the route reads or gives, all the way down
   reflect.parameters(handler) >> for p {
     reflect.name(p.type) -> type_name
     if reflect.kind(S) == "struct" {
@@ -175,136 +174,12 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
       []
     } -> services_of
     if reflect.kind(p.type) == "struct" && type_name != "Request" && services_of >> length == 0 {
-      if reflect.kind(p.type) == "struct" || reflect.kind(p.type) == "enum" {
-        reflect.attribute(p.type, std.json.Names) ?? std.json.Names() -> names
-        TypeInfo(
-          name: reflect.name(p.type),
-          kind: reflect.kind(p.type),
-          plain: reflect.kind(p.type) == "enum" && reflect.is_plain(p.type),
-          fields: if reflect.kind(p.type) == "struct" {
-            reflect.fields(p.type) >> for f {
-              reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
-              if !key.skip {
-                FieldInfo(
-                  name: key.name ?? std.json.styled(f.name, names.fields),
-                  type_name: reflect.name(f.type),
-                  required: !reflect.has_default(f) && !reflect.is_optional(f.type),
-                )
-              }
-            }
-          } else {
-            []
-          },
-          cases: if reflect.kind(p.type) == "enum" {
-            reflect.cases(p.type) >> for c {
-              reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
-              key.name ?? std.json.styled(c.name, names.cases)
-            }
-          } else {
-            []
-          },
-        )
-      }
+      types_of(p.type, [])
+    } else {
+      []
     }
-  } -> body_types
-  [reflect.returns(handler)] >> for t {
-    if reflect.name(t) != "Result" && (reflect.kind(t) == "struct" || reflect.kind(t) == "enum") {
-        reflect.attribute(t, std.json.Names) ?? std.json.Names() -> names
-        TypeInfo(
-          name: reflect.name(t),
-          kind: reflect.kind(t),
-          plain: reflect.kind(t) == "enum" && reflect.is_plain(t),
-          fields: if reflect.kind(t) == "struct" {
-            reflect.fields(t) >> for f {
-              reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
-              if !key.skip {
-                FieldInfo(
-                  name: key.name ?? std.json.styled(f.name, names.fields),
-                  type_name: reflect.name(f.type),
-                  required: !reflect.has_default(f) && !reflect.is_optional(f.type),
-                )
-              }
-            }
-          } else {
-            []
-          },
-          cases: if reflect.kind(t) == "enum" {
-            reflect.cases(t) >> for c {
-              reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
-              key.name ?? std.json.styled(c.name, names.cases)
-            }
-          } else {
-            []
-          },
-        )
-      }
-  } -> result_types
-  reflect.arguments(reflect.returns(handler)) >> for t {
-    if reflect.kind(t) == "struct" || reflect.kind(t) == "enum" {
-        reflect.attribute(t, std.json.Names) ?? std.json.Names() -> names
-        TypeInfo(
-          name: reflect.name(t),
-          kind: reflect.kind(t),
-          plain: reflect.kind(t) == "enum" && reflect.is_plain(t),
-          fields: if reflect.kind(t) == "struct" {
-            reflect.fields(t) >> for f {
-              reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
-              if !key.skip {
-                FieldInfo(
-                  name: key.name ?? std.json.styled(f.name, names.fields),
-                  type_name: reflect.name(f.type),
-                  required: !reflect.has_default(f) && !reflect.is_optional(f.type),
-                )
-              }
-            }
-          } else {
-            []
-          },
-          cases: if reflect.kind(t) == "enum" {
-            reflect.cases(t) >> for c {
-              reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
-              key.name ?? std.json.styled(c.name, names.cases)
-            }
-          } else {
-            []
-          },
-        )
-      }
-  } -> argument_types
-  reflect.arguments(reflect.returns(handler)) >> for a {
-    reflect.arguments(a) >> for t {
-      if reflect.kind(t) == "struct" || reflect.kind(t) == "enum" {
-        reflect.attribute(t, std.json.Names) ?? std.json.Names() -> names
-        TypeInfo(
-          name: reflect.name(t),
-          kind: reflect.kind(t),
-          plain: reflect.kind(t) == "enum" && reflect.is_plain(t),
-          fields: if reflect.kind(t) == "struct" {
-            reflect.fields(t) >> for f {
-              reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
-              if !key.skip {
-                FieldInfo(
-                  name: key.name ?? std.json.styled(f.name, names.fields),
-                  type_name: reflect.name(f.type),
-                  required: !reflect.has_default(f) && !reflect.is_optional(f.type),
-                )
-              }
-            }
-          } else {
-            []
-          },
-          cases: if reflect.kind(t) == "enum" {
-            reflect.cases(t) >> for c {
-              reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
-              key.name ?? std.json.styled(c.name, names.cases)
-            }
-          } else {
-            []
-          },
-        )
-      }
-    }
-  } -> inner_types
+  } >> std.lists.flatten -> body_types
+  types_of(reflect.returns(handler), []) -> result_types
 
   reflect.returns(handler) -> returned
   reflect.name(returned) -> returned_name
@@ -333,23 +208,73 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     [ResponseInfo(status: "200", description: "done", type_name: returned_name)]
   } -> responses
 
-  # (a loop unrolled while compiling keeps a round's none, so they are
-  # dropped here)
   Operation(
     method: method,
     path: pattern >> openapi_path,
     id: reflect.name(handler),
-    params: params >> for p { p ?? continue },
+    params: params,
     responses: responses,
-    types: (body_types >> for t { t ?? continue }) ++ (result_types >> for t { t ?? continue })
-      ++ (argument_types >> for t { t ?? continue }) ++ (inner_types >> std.lists.flatten >> for t { t ?? continue }),
+    types: body_types ++ result_types,
+  )
+}
+
+# The structs and enums a type is or holds, all the way down: itself, its
+# fields' types, its cases' values and its type arguments (a list's items, a
+# Result's). `seen` are the types it is inside, so one holding itself
+# (`next: Node?`) ends.
+fn types_of(comptime t: type, comptime seen: [string]): [TypeInfo] {
+  reflect.name(t) -> name
+  seen ++ [name] -> inside
+  if seen >> has(name) || name == "Request" || name == "Response" || name == "Json" {
+    []
+  } else reflect.kind(t) == "struct" {
+    reflect.fields(t) >> for f { types_of(f.type, inside) } >> std.lists.flatten -> held
+    [info_of(t)] ++ held
+  } else reflect.kind(t) == "enum" && name != "Result" {
+    reflect.cases(t) >> for c {
+      reflect.values(c) >> for v { types_of(v.type, inside) } >> std.lists.flatten
+    } >> std.lists.flatten -> held
+    [info_of(t)] ++ held
+  } else {
+    reflect.arguments(t) >> for a { types_of(a, inside) } >> std.lists.flatten
+  }
+}
+
+# A struct's or enum's schema as its JSON is written.
+fn info_of(comptime t: type): TypeInfo {
+  reflect.attribute(t, std.json.Names) ?? std.json.Names() -> names
+  TypeInfo(
+    name: reflect.name(t),
+    kind: reflect.kind(t),
+    plain: reflect.kind(t) == "enum" && reflect.is_plain(t),
+    fields: if reflect.kind(t) == "struct" {
+      reflect.fields(t) >> for f {
+        reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
+        if !key.skip {
+          FieldInfo(
+            name: key.name ?? std.json.styled(f.name, names.fields),
+            type_name: reflect.name(f.type),
+            required: !reflect.has_default(f) && !reflect.is_optional(f.type),
+          )
+        }
+      }
+    } else {
+      []
+    },
+    cases: if reflect.kind(t) == "enum" {
+      reflect.cases(t) >> for c {
+        reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+        key.name ?? std.json.styled(c.name, names.cases)
+      }
+    } else {
+      []
+    },
   )
 }
 
 # The API described as an OpenAPI 3.1 document: its routes, their
 # parameters, bodies and responses, and the structs and enums they use as
-# schemas. A struct only reached through another's field is described as
-# an object without its fields.
+# schemas, all the way down.
 pub fn openapi[S](app: App[S], title: string, version: string): Json {
   app.operations >> for o { o.types } >> std.lists.flatten -> all_types
   all_types >> for t { (t.name, t) } >> std.maps.from_entries -> types

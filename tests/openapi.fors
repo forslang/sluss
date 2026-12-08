@@ -5,7 +5,11 @@ use std.http.{Request, Response}
 use std.json
 use std.json.{Json}
 
-struct Item: json.Jsonable { id: int, name: string, tags: [string] = [], note: string? = none }
+struct Owner: json.Jsonable { name: string }
+struct Item: json.Jsonable { id: int, name: string, tags: [string] = [], note: string? = none, owner: Owner? = none }
+
+# a type holding itself
+struct Node: json.Jsonable { value: int, next: Node? = none }
 struct NewItem: json.Jsonable { name: string }
 
 enum Failure: json.Jsonable { Missing, Taken }
@@ -30,6 +34,8 @@ fn remove(id: int): none { }
 
 fn raw(request: Request): Response { "raw" >> std.http.text }
 
+fn chain(): Node { Node(value: 1, next: Node(value: 2)) }
+
 fn document(): Json {
   sluss.app(Services(store: Store()))
     >> sluss.get("/items/:id", item)
@@ -37,6 +43,7 @@ fn document(): Json {
     >> sluss.post("/items", add)
     >> sluss.delete("/items/:id", remove)
     >> sluss.get("/raw", raw)
+    >> sluss.get("/chain", chain)
     >> sluss.openapi("Items", "2.0")
 }
 
@@ -106,4 +113,13 @@ test "with_openapi serves the document" {
   response.status >> assert_eq(200)
   response.body >> std.binary.to_text ?? "" >> json.parse ?? json.Null -> served
   served >> at(["info", "title"]) >> assert_eq("\"Items\"")
+}
+
+test "types inside others are components too, a type holding itself included" {
+  document() -> doc
+  doc >> at(["components", "schemas", "Item", "properties", "owner"])
+    >> assert_eq("\{\"anyOf\":[\{\"$ref\":\"#/components/schemas/Owner\"},\{\"type\":\"null\"}]}")
+  doc >> at(["components", "schemas", "Owner", "required"]) >> assert_eq("[\"name\"]")
+  doc >> at(["components", "schemas", "Node", "properties", "next"])
+    >> assert_eq("\{\"anyOf\":[\{\"$ref\":\"#/components/schemas/Node\"},\{\"type\":\"null\"}]}")
 }
