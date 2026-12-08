@@ -34,7 +34,7 @@ fn search(q: string, page: int?, store: Store): [Item] { store.items >> std.maps
 
 fn add(body: NewItem): Result[Item, Failure] { Ok(Item(id: 1, name: body.name)) }
 
-fn remove(id: int): none { }
+fn remove(id: int): none {}
 
 fn raw(request: Request): Response { "raw" >> std.http.text }
 
@@ -167,4 +167,16 @@ test "a value made from the request is no parameter or body" {
     >> assert_eq("[\{\"in\":\"path\",\"name\":\"id\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}}]")
   doc >> at(["paths", r"/mine/{id}", "get", "requestBody"]) >> assert_eq("-")
   doc >> at(["components", "schemas", "Caller"]) >> assert_eq("-")
+}
+
+fn owned(owner: int, id: int): string { "{owner} {id}" }
+
+test "a group's routes have its path, its wildcards and its tag" {
+  sluss.app(Services(store: Store()))
+    >> sluss.group("/owners/:owner/items", fn(items) { items >> sluss.get("/:id", owned) })
+    >> sluss.openapi("Items", "2.0") -> doc
+  doc >> at(["paths", r"/owners/{owner}/items/{id}", "get", "tags"]) >> assert_eq("[\"items\"]")
+  doc >> at(["paths", r"/owners/{owner}/items/{id}", "get", "parameters"])
+    >> assert_eq("[\{\"in\":\"path\",\"name\":\"owner\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}},"
+      ++ "\{\"in\":\"path\",\"name\":\"id\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}}]")
 }

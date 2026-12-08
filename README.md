@@ -137,6 +137,27 @@ as an integer of nanoseconds. What it doesn't describe yet: an enum whose cases 
 with only its `type`, and an `Err` lists every case of its enum, not only those the handler
 can return.
 
+## Route groups
+
+`sluss.group(prefix, fn(app) { … })` puts routes under a prefix, with middleware of
+their own:
+
+```fors fragment
+sluss.app(services)
+  >> sluss.get("/health", health)
+  >> sluss.group("/users/:user", fn(users) {
+    users
+      >> sluss.wrap(signed_in)
+      >> sluss.get("/posts", list_posts)
+      >> sluss.post("/posts", add_post)
+  })
+```
+
+A wildcard in the prefix is a parameter like any other (`user: int` in `list_posts`), the
+group's middleware wraps only its own routes, groups nest, and in the OpenAPI document a
+group's routes are tagged with the last plain part of its prefix (`users` above; a nested
+group's own prefix wins).
+
 ## Middleware and tests
 
 `sluss.wrap` takes any `fn(http.Handler): http.Handler`, such as `http.logged`. Middleware

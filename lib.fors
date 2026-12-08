@@ -30,6 +30,9 @@
 # answered as below and whose `Err` is a `Problem` (its status, the error
 # as JSON), and anything else Jsonable as 200 with JSON.
 #
+# `sluss.group("/users/:user", fn(users) { … })` puts routes under a prefix,
+# with middleware of their own.
+#
 # The routes describe themselves as an OpenAPI document: `sluss.openapi`
 # gives it, `sluss.with_openapi` serves it.
 
@@ -76,6 +79,9 @@ pub struct App[S] {
   wrappers: [fn(Handler): Handler] = []
   operations: [Operation] = []
   documents: [OpenApi] = []
+  # inside a group: its prefix, and the tag its routes get
+  prefix: string = ""
+  tag: string? = none
 }
 
 # Where to serve the OpenAPI document, and its title and version.
@@ -89,6 +95,7 @@ pub struct Operation {
   params: [ParamInfo]
   responses: [ResponseInfo]
   types: [TypeInfo]
+  tags: [string] = []
 }
 
 # A struct or enum a route reads or gives, as reflection saw it.
@@ -166,13 +173,63 @@ pub fn delete[S, F](app: App[S], comptime pattern: string, comptime handler: F):
 pub fn on[S, F](app: App[S], comptime method: string, comptime pattern: string, comptime handler: F): App[S] {
   check_route(pattern, handler)
   app.services -> services
-  describe(app.services, method, pattern, handler) -> operation
+  app.prefix ++ pattern -> path
+  # a group's wildcards are in the path too
+  app.prefix >> wildcards -> from_prefix
+  describe(app.services, method, pattern, handler) -> described
+  described with(
+    path: path >> openapi_path,
+    params: described.params >> for p {
+      if p.place == "query" && from_prefix >> has(p.name) { p with(place: "path", required: true) } else { p }
+    },
+    tags: if app.tag -> tag { [tag] } else { [] },
+  ) -> operation
   app with(
-    router: app.router >> http.route("{method} {pattern}", fn(request) {
+    router: app.router >> http.route("{method} {path}", fn(request) {
       answer(services, request, pattern, handler) >> http.either
     }),
     operations: app.operations >> push(operation),
   )
+}
+
+# Routes under a prefix (`"/todos"`, or `"/users/:id"` with a wildcard a
+# handler can take): the routes `routes` adds are answered at the prefix
+# followed by their own pattern (`""` for the prefix itself), middleware
+# it adds with `wrap` applies to them only, wherever it is added, and the
+# OpenAPI document tags them with the prefix's last plain segment.
+#
+#     sluss.app(services)
+#       >> sluss.group("/todos", fn(todos) {
+#         todos
+#           >> sluss.get("", list_todos)
+#           >> sluss.get("/:id", get_todo)
+#           >> sluss.wrap(http.logged)
+#       })
+pub fn group[S](app: App[S], prefix: string, routes: fn(App[S]): App[S]): App[S] {
+  App(services: app.services, prefix: app.prefix ++ prefix, tag: prefix >> tag_of ?? app.tag) >> routes -> inner
+  inner.wrappers >> std.lists.reverse -> outermost_last
+  inner.router.routes >> std.lists.fold(app.router, fn(router, route) {
+    route.handler -> mut wrapped
+    outermost_last >> for middleware { wrapped >> middleware => wrapped }
+    router >> http.route(route.pattern, wrapped)
+  }) -> merged
+  app with(router: merged, operations: app.operations ++ inner.operations, documents: app.documents ++ inner.documents)
+}
+
+# The names of a pattern's wildcards (`/users/:id` gives `id`).
+fn wildcards(pattern: string): [string] {
+  pattern >> strings.split("/") >> for segment {
+    if segment >> strings.starts_with(":") || segment >> strings.starts_with("*") {
+      segment >> slice(1..(segment >> length))
+    }
+  }
+}
+
+# A group's tag: its prefix's last plain segment, none for `/`.
+fn tag_of(prefix: string): string? {
+  prefix >> strings.split("/") >> for segment {
+    if segment != "" && !(segment >> strings.starts_with(":")) && !(segment >> strings.starts_with("*")) { segment }
+  } >> last
 }
 
 # A route described for OpenAPI: its parameters, body, responses and the
@@ -347,7 +404,7 @@ pub fn openapi[S](app: App[S], title: string, version: string): Json {
     ("paths", paths >> std.maps.entries >> for (path, methods) { (path, Object(methods)) } >> std.json.object_of),
     ("components", std.json.object_of([
       ("schemas", types >> std.maps.values >> for t { (t.name, t >> type_schema(described)) } >> push(("Problem", problem_schema()))
-        >> std.json.object_of),
+          >> std.json.object_of),
     ])),
   ] >> std.json.object_of
 }
@@ -391,14 +448,14 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
     all >> std.lists.first ?? ResponseInfo(status: status, description: "") -> first
     [("description", Text(all >> for r { r.description } >> strings.join(", ")))] ++
       (if first.type_name -> type_name {
-        if first.problem {
-          [("content", problem_content(type_name >> schema_of(described)))]
-        } else {
-          [("content", json_content(type_name >> schema_of(described)))]
-        }
+      if first.problem {
+        [("content", problem_content(type_name >> schema_of(described)))]
       } else {
-        []
-      }) -> entries
+        [("content", json_content(type_name >> schema_of(described)))]
+      }
+    } else {
+      []
+    }) -> entries
     (status, entries >> std.json.object_of)
   } -> answers
   if parameters >> length > 0 || body != none {
@@ -413,6 +470,7 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
   [
     ("operationId", Text(id)),
     ("parameters", Array(parameters)),
+    ("tags", Array(operation.tags >> for t { Text(t) })),
     ("responses", all_answers >> std.json.object_of),
   ] ++ (if body -> b {
     [("requestBody", std.json.object_of([("required", Bool(true)), ("content", json_content(b.type_name >> schema_of(described)))]))]
@@ -637,11 +695,20 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
     } else reflect.implements(p.type, FromRequest) {
       from_request(request)?
     } else type_name == "int" {
-      request >> http.query_int(p.name)? ?? return Err(missing(p.name))
+      # a group's wildcard, else the query
+      if request.params >> has(p.name) {
+        request >> http.param_int(p.name)?
+      } else {
+        request >> http.query_int(p.name)? ?? return Err(missing(p.name))
+      }
     } else type_name == "int?" {
       request >> http.query_int(p.name)?
     } else type_name == "string" {
-      request >> query_text(p.name) ?? return Err(missing(p.name))
+      if request.params >> has(p.name) {
+        request >> http.param(p.name)?
+      } else {
+        request >> query_text(p.name) ?? return Err(missing(p.name))
+      }
     } else type_name == "string?" {
       request >> query_text(p.name)
     } else type_name == "float" {

@@ -36,7 +36,7 @@ fn add(body: NewItem, store: Store): Result[Item, Failure] {
   Ok(Item(id: 2, name: body.name))
 }
 
-fn remove(id: int): none { }
+fn remove(id: int): none {}
 
 fn time(clock: Clock): string { clock.now }
 
@@ -166,4 +166,31 @@ test "errors are answered as problems (RFC 9457)" {
   http.request(http.Get, "/crash") >> crashing >> shown >> assert_eq("500 problem: ")
   sluss.problem(401, "sign in").body >> std.binary.to_text ?? ""
     >> assert_eq("\{\"detail\":\"sign in\",\"status\":401,\"title\":\"Unauthorized\",\"type\":\"about:blank\"}")
+}
+
+fn list_posts(user: int): string { "posts of {user}" }
+
+fn get_post(user: int, post: int): string { "post {post} of {user}" }
+
+fn tagged(handler: http.Handler): http.Handler {
+  fn(request) { request >> handler >> http.with_header("x-group", "users") }
+}
+
+test "a group answers its routes under its prefix, its middleware on them only" {
+  sluss.app(Services(store: Store(), clock: Clock()))
+    >> sluss.get("/time", time)
+    >> sluss.group("/users/:user", fn(users) {
+      users
+        >> sluss.wrap(tagged)
+        >> sluss.get("/posts", list_posts)
+        >> sluss.group("/posts", fn(posts) { posts >> sluss.get("/:post", get_post) })
+    })
+    >> sluss.handler -> app
+  http.request(http.Get, "/users/7/posts") >> app -> listed
+  listed >> shown >> assert_eq("200 \"posts of 7\"")
+  listed.headers >> get_or("x-group", "") >> assert_eq("users")
+  http.request(http.Get, "/users/7/posts/3") >> app >> shown >> assert_eq("200 \"post 3 of 7\"")
+  http.request(http.Get, "/users/x/posts") >> app >> shown >> assert_eq("400 problem: 'user' must be a whole number, found \"x\"")
+  http.request(http.Get, "/time") >> app -> outside
+  outside.headers >> get_or("x-group", "none") >> assert_eq("none")
 }
