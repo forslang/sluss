@@ -72,6 +72,24 @@ pub trait FromRequest {
   fn from_request(request: Request): Result[Self, Response]
 }
 
+# Written before a type implementing FromRequest, how a request proves who
+# sent it, so the OpenAPI document marks the routes taking one as needing
+# it (with a 401 answer):
+#
+#     @sluss.Auth(scheme: sluss.Bearer)
+#     struct User { id: int }
+#
+# `Header` and `Cookie` name theirs: `@sluss.Auth(scheme: sluss.Header,
+# name: "X-Api-Key")`. Checking it is still from_request's work.
+pub struct Auth {
+  scheme: Scheme = Bearer
+  name: string? = none
+}
+
+# How a request proves who sent it: a bearer token or basic credentials in
+# `Authorization`, or a key in a header or cookie of its own.
+pub enum Scheme { Bearer, Basic, Header, Cookie }
+
 # An API: its services (what handlers ask for by type), its routes, and the
 # middleware around them.
 pub struct App[S] {
@@ -99,6 +117,23 @@ pub struct Operation {
   responses: [ResponseInfo]
   types: [TypeInfo]
   tags: [string] = []
+  summary: string? = none
+  description: string? = none
+  deprecated: bool = false
+  # the Auth of the FromRequest types it takes, by type name
+  security: [(string, Auth)] = []
+}
+
+# Written before a handler, what the OpenAPI document says about its
+# route: a one-line summary, a longer description (Markdown), and whether
+# it is deprecated.
+#
+#     @sluss.Doc(summary: "Gets a user", description: "By id; 404 if none.")
+#     fn get_user(id: int, store: Store): Result[User, ApiError] { … }
+pub struct Doc {
+  summary: string? = none
+  description: string? = none
+  deprecated: bool = false
 }
 
 # A struct or enum a route reads or gives, as reflection saw it.
@@ -108,6 +143,8 @@ pub struct TypeInfo {
   plain: bool = false
   fields: [FieldInfo] = []
   cases: [string] = []
+  # an enum whose cases hold values: each case as JSON writes it
+  variants: [CaseInfo] = []
   # for a type JSON writes as one value (the time types): its JSON type,
   # format and an example
   scalar: string? = none
@@ -121,6 +158,14 @@ pub struct FieldInfo {
   name: string
   type_name: string
   required: bool
+}
+
+# A case of an enum whose cases hold values: its name in JSON, and its
+# values, by name (`named`) or in order under `values`.
+pub struct CaseInfo {
+  name: string
+  named: bool
+  values: [FieldInfo]
 }
 
 # A parameter of a route: where it comes from ("path" or "query") and its
@@ -301,10 +346,21 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     [ResponseInfo(status: "200", description: "done", type_name: returned_name)]
   } -> responses
 
+  reflect.attribute(handler, Doc) ?? Doc() -> doc
+  reflect.parameters(handler) >> for p {
+    if reflect.kind(p.type) != "other" && reflect.implements(p.type, FromRequest) && reflect.has(p.type, Auth) {
+      reflect.attribute(p.type, Auth) ?? Auth() -> auth
+      (reflect.name(p.type), Auth(scheme: auth.scheme, name: auth.name))
+    }
+  } -> security
   Operation(
     method: method,
     path: pattern >> openapi_path,
     id: reflect.name(handler),
+    summary: doc.summary,
+    description: doc.description,
+    deprecated: doc.deprecated,
+    security: security,
     params: params,
     responses: responses,
     types: body_types ++ result_types,
@@ -384,6 +440,24 @@ fn info_of(comptime t: type): TypeInfo {
     } else {
       []
     },
+    variants: if reflect.kind(t) == "enum" && !reflect.is_plain(t) {
+      reflect.cases(t) >> for c {
+        reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+        CaseInfo(
+          name: key.name ?? std.json.styled(c.name, names.cases),
+          named: reflect.named(c),
+          values: reflect.values(c) >> for v {
+            FieldInfo(
+              name: if reflect.named(c) { std.json.styled(v.name, names.fields) } else { "{v.index}" },
+              type_name: reflect.name(v.type),
+              required: !reflect.is_optional(v.type),
+            )
+          },
+        )
+      }
+    } else {
+      []
+    },
   )
 }
 
@@ -401,15 +475,33 @@ pub fn openapi[S](app: App[S], title: string, version: string): Json {
     paths >> set(o.path, methods) => paths
   }
 
+  app.operations >> for o { o.security } >> std.lists.flatten >> std.maps.from_entries -> schemes
+  [("schemas", types >> std.maps.values >> for t { (t.name, t >> type_schema(described)) } >> push(("Problem", problem_schema()))
+      >> std.json.object_of)] -> components
+  if schemes != [:] {
+    components >> push(("securitySchemes", schemes >> std.maps.entries >> for (name, auth) { (name, auth >> scheme_json) }
+        >> std.json.object_of))
+  } else {
+    components
+  } -> all_components
+
   [
     ("openapi", Text("3.1.0")),
     ("info", std.json.object_of([("title", Text(title)), ("version", Text(version))])),
     ("paths", paths >> std.maps.entries >> for (path, methods) { (path, Object(methods)) } >> std.json.object_of),
-    ("components", std.json.object_of([
-      ("schemas", types >> std.maps.values >> for t { (t.name, t >> type_schema(described)) } >> push(("Problem", problem_schema()))
-          >> std.json.object_of),
-    ])),
+    ("components", all_components >> std.json.object_of),
   ] >> std.json.object_of
+}
+
+# An Auth as an OpenAPI security scheme.
+fn scheme_json(auth: Auth): Json {
+  auth.name ?? "" -> name
+  auth.scheme >> match {
+    Bearer { [("type", Text("http")), ("scheme", Text("bearer"))] }
+    Basic { [("type", Text("http")), ("scheme", Text("basic"))] }
+    Header { [("type", Text("apiKey")), ("in", Text("header")), ("name", Text(name))] }
+    Cookie { [("type", Text("apiKey")), ("in", Text("cookie")), ("name", Text(name))] }
+  } >> std.json.object_of
 }
 
 # The API with its OpenAPI document served at the path (`"/openapi.json"`),
@@ -502,6 +594,14 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
     ])))
   } else {
     answers
+  } -> read_answers
+  if operation.security != [] {
+    read_answers >> push(("401", std.json.object_of([
+      ("description", Text("who sent the request isn't known")),
+      ("content", problem_content(none)),
+    ])))
+  } else {
+    read_answers
   } -> all_answers
 
   [
@@ -509,7 +609,15 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
     ("parameters", Array(parameters)),
     ("tags", Array(operation.tags >> for t { Text(t) })),
     ("responses", all_answers >> std.json.object_of),
-  ] ++ (if body -> b {
+  ] ++ (if operation.summary -> summary { [("summary", Text(summary))] } else { [] }) ++
+    (if operation.description -> description { [("description", Text(description))] } else { [] }) ++
+    (if operation.deprecated { [("deprecated", Bool(true))] } else { [] }) ++
+    (if operation.security != [] {
+    [("security", Array([operation.security >> for (name, _) { (name, Array([])) } >> std.json.object_of]))]
+  } else {
+    []
+  }) ++
+    (if body -> b {
     [("requestBody", std.json.object_of([("required", Bool(true)), ("content", json_content(b.type_name >> schema_of(described)))]))]
   } else {
     []
@@ -571,13 +679,37 @@ fn type_schema(info: TypeInfo, described: Set[string]): Json {
     std.json.object_of([("type", Text("string")), ("enum", Array(info.cases >> for c { Text(c) }))])
   } else {
     std.json.object_of([
-      ("type", Text("object")),
-      ("properties", std.json.object_of([
-        ("type", std.json.object_of([("type", Text("string")), ("enum", Array(info.cases >> for c { Text(c) }))])),
-      ])),
-      ("required", Array([Text("type")])),
+      ("oneOf", Array(info.variants >> for c { c >> case_schema(described) })),
+      ("discriminator", std.json.object_of([("propertyName", Text("type"))])),
     ])
   }
+}
+
+# A case of an enum holding values: an object with the case's name as its
+# `type`, and its values by name or as a `values` array.
+fn case_schema(case: CaseInfo, described: Set[string]): Json {
+  [("type", std.json.object_of([("const", Text(case.name))]))] -> tag
+  if case.named {
+    case.values >> for v { (v.name, v.type_name >> schema_of(described)) } -> properties
+    case.values >> std.lists.filter(fn(v) { v.required }) >> for v { Text(v.name) } -> required
+    (tag ++ properties, [Text("type")] ++ required)
+  } else case.values == [] {
+    (tag, [Text("type")])
+  } else {
+    case.values >> for v { v.type_name >> schema_of(described) } -> items
+    (tag ++ [("values", std.json.object_of([
+      ("type", Text("array")),
+      ("prefixItems", Array(items)),
+      ("minItems", Int(items >> length)),
+      ("maxItems", Int(items >> length)),
+    ]))], [Text("type"), Text("values")])
+  } -> (properties, required)
+  std.json.object_of([
+    ("type", Text("object")),
+    ("title", Text(case.name)),
+    ("properties", properties >> std.json.object_of),
+    ("required", Array(required)),
+  ])
 }
 
 # A type's schema from its name as Fors writes it (`int?`, `[User]`,

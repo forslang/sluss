@@ -209,3 +209,71 @@ test "with_docs without with_openapi serves a document beside the page" {
   spec >> body_of >> json.parse ?? json.Null >> at(["paths", r"/items/{id}", "get", "operationId"])
     >> assert_eq("\"item\"")
 }
+
+@json.Names(fields: json.Camel)
+enum Shape: json.Jsonable { Circle(radius_cm: int), Pair(int, string), Empty, Maybe(note: string?) }
+
+fn shape(): Shape { Empty }
+
+test "an enum whose cases hold values is one of an object per case" {
+  sluss.app(none) >> sluss.get("/shape", shape) >> sluss.openapi("Shapes", "1") -> doc
+  doc >> at(["components", "schemas", "Shape", "discriminator"]) >> assert_eq("\{\"propertyName\":\"type\"}")
+  doc >> at(["components", "schemas", "Shape", "oneOf"]) -> cases
+  cases >> assert_eq("["
+    ++ "\{\"properties\":\{\"radiusCm\":\{\"format\":\"int64\",\"type\":\"integer\"},\"type\":\{\"const\":\"Circle\"}},"
+    ++ "\"required\":[\"type\",\"radiusCm\"],\"title\":\"Circle\",\"type\":\"object\"},"
+    ++ "\{\"properties\":\{\"type\":\{\"const\":\"Pair\"},\"values\":\{\"maxItems\":2,\"minItems\":2,\"prefixItems\":"
+    ++ "[\{\"format\":\"int64\",\"type\":\"integer\"},\{\"type\":\"string\"}],\"type\":\"array\"}},"
+    ++ "\"required\":[\"type\",\"values\"],\"title\":\"Pair\",\"type\":\"object\"},"
+    ++ "\{\"properties\":\{\"type\":\{\"const\":\"Empty\"}},\"required\":[\"type\"],\"title\":\"Empty\",\"type\":\"object\"},"
+    ++ "\{\"properties\":\{\"note\":\{\"anyOf\":[\{\"type\":\"string\"},\{\"type\":\"null\"}]},\"type\":\{\"const\":\"Maybe\"}},"
+    ++ "\"required\":[\"type\"],\"title\":\"Maybe\",\"type\":\"object\"}]")
+}
+
+@sluss.Doc(summary: "Gets an item", description: "By its *id*.", deprecated: true)
+fn documented(id: int): string { "{id}" }
+
+test "a handler's Doc describes its route" {
+  sluss.app(none) >> sluss.get("/items/:id", documented) >> sluss.get("/shape", shape) >> sluss.openapi("Items", "1") -> doc
+  doc >> at(["paths", r"/items/{id}", "get", "summary"]) >> assert_eq("\"Gets an item\"")
+  doc >> at(["paths", r"/items/{id}", "get", "description"]) >> assert_eq("\"By its *id*.\"")
+  doc >> at(["paths", r"/items/{id}", "get", "deprecated"]) >> assert_eq("true")
+  doc >> at(["paths", "/shape", "get", "summary"]) >> assert_eq("-")
+}
+
+@sluss.Auth(scheme: sluss.Bearer)
+struct Account { id: int }
+
+impl sluss.FromRequest for Account {
+  fn from_request(_request: Request): Result[Account, Response] { Ok(Account(id: 1)) }
+}
+
+@sluss.Auth(scheme: sluss.Header, name: "X-Api-Key")
+struct Robot { name: string }
+
+impl sluss.FromRequest for Robot {
+  fn from_request(_request: Request): Result[Robot, Response] { Ok(Robot(name: "r2")) }
+}
+
+fn account(who: Account): string { "{who.id}" }
+fn robot(who: Robot): string { who.name }
+
+test "a route taking a FromRequest with Auth needs it" {
+  sluss.app(none)
+    >> sluss.get("/account", account)
+    >> sluss.get("/robot", robot)
+    >> sluss.get("/shape", shape)
+    >> sluss.openapi("Auth", "1") -> doc
+  doc >> at(["paths", "/account", "get", "security"]) >> assert_eq("[\{\"Account\":[]}]")
+  doc >> at(["paths", "/account", "get", "responses", "401", "description"])
+    >> assert_eq("\"who sent the request isn't known\"")
+  doc >> at(["paths", "/shape", "get", "security"]) >> assert_eq("-")
+  doc >> at(["paths", "/shape", "get", "responses", "401"]) >> assert_eq("-")
+  doc >> at(["components", "securitySchemes"]) >> assert_eq("\{\"Account\":\{\"scheme\":\"bearer\",\"type\":\"http\"},"
+    ++ "\"Robot\":\{\"in\":\"header\",\"name\":\"X-Api-Key\",\"type\":\"apiKey\"}}")
+}
+
+test "a document without Auth has no security schemes" {
+  sluss.app(none) >> sluss.get("/shape", shape) >> sluss.openapi("Auth", "1") >> at(["components", "securitySchemes"])
+    >> assert_eq("-")
+}

@@ -138,9 +138,26 @@ loads Scalar from jsDelivr, so the browser needs to reach it. It shows the docum
 Types inside others (a field's type, a list's items, a case's values) are components too,
 all the way down. `std.time`'s types are described as the JSON they write: a `Timestamp` as a
 `date-time` string, a `Date` as a `date`, a `Time` and a `DateTime` as strings, a `Duration`
-as an integer of nanoseconds. What it doesn't describe yet: an enum whose cases hold values is an object
-with only its `type`, and an `Err` lists every case of its enum, not only those the handler
-can return.
+as an integer of nanoseconds. An enum whose cases hold values is one of an object per case,
+told apart by its `type`.
+
+A handler can say more about its route with `@sluss.Doc`, and a `FromRequest` type how a
+request proves who sent it with `@sluss.Auth`, which marks every route taking one as needing
+it (with a 401 answer) and adds the scheme to the document:
+
+```fors fragment
+@sluss.Auth(scheme: sluss.Bearer)
+struct User { id: int, name: string }
+
+@sluss.Doc(summary: "The signed-in user", description: "From the bearer token.")
+fn me(user: User): User { user }
+```
+
+`sluss.Basic` is the other scheme in `Authorization`; `sluss.Header` and `sluss.Cookie` name
+theirs, `@sluss.Auth(scheme: sluss.Header, name: "X-Api-Key")`. `@sluss.Auth` only describes:
+checking the request is still `from_request`'s work. What the document doesn't hold yet: an
+`Err` lists every case of its enum, not only those the handler can return, and a handler
+returning a `Response` is described as giving any response.
 
 ## Route groups
 
