@@ -49,6 +49,7 @@ Each parameter is, in this order:
 | a type that is a field's type of the app's services (`db: Db`) | the services, given to `sluss.app` |
 | a type implementing `sluss.FromRequest` (`user: User`) | made from the request; its `Err` is the answer instead |
 | an `int`, `string`, `float` or `bool` | the query; required, or none when absent if optional (`page: int?`) |
+| a struct deriving `sluss.Query` | its fields, from the query (and the route, for one named like a wildcard) |
 | a struct | the body, read as JSON (400 when it doesn't fit) |
 
 A route wildcard the handler has no parameter for is a compile error at the route:
@@ -153,7 +154,30 @@ the JSON names it (`userName` under `@json.Names(fields: json.Camel)`, `address.
 A body that isn't JSON, or isn't the type's shape, is still a 400. The OpenAPI document
 describes what the rules check on each field (`minLength`, `maxLength`, `minimum`,
 `maximum`, `minItems`, `maxItems`, `format: email`, `enum`) and lists the 422 for routes whose
-body has rules. Rules on query and path parameters aren't supported yet.
+body has rules.
+
+Query and path parameters with rules go in a struct deriving `sluss.Query`, read field by
+field from the query string, a field named like a route wildcard from the path. A field with a
+default or an optional type may be left out:
+
+```fors fragment
+struct Paging: sluss.Query { limit: int = 20, page: int = 1, search: string? = none }
+
+impl validation.Validate for Paging {
+  fn rules(): validation.Rules[Paging] {
+    validation.of(Paging)
+      >> field("limit") >> within(1..=100)
+      >> field("page") >> at_least(1)
+      >> done
+  }
+}
+
+fn list_items(paging: Paging, store: Store): [Item] { … paging.limit … }
+```
+
+`?limit=500` is a 422 (`"the query has a problem"`, its path `limit`), `?limit=many` a 400. In
+the OpenAPI document each field is a parameter of its own, with its rules. A Query struct's
+fields are ints, floats, text or bools, optional or not; anything else is a compile error.
 
 ## Serving
 

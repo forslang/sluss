@@ -99,6 +99,58 @@ test "the document holds what the rules check, and the 422" {
     >> assert_eq("\{\"maxLength\":5,\"minLength\":5,\"type\":\"string\"}")
   doc >> at(["components", "schemas", "Line", "properties", "amount"])
     >> assert_eq("\{\"format\":\"int64\",\"minimum\":1,\"type\":\"integer\"}")
-  doc >> at(["paths", "/orders", "post", "responses", "422", "description"]) >> assert_eq("\"the body breaks its rules\"")
+  doc >> at(["paths", "/orders", "post", "responses", "422", "description"]) >> assert_eq("\"the request breaks its rules\"")
   doc >> at(["components", "schemas", "Problem", "properties", "errors", "type"]) >> assert_eq("\"array\"")
+}
+
+# Query and path parameters in a struct, with rules of their own.
+struct Paging: sluss.Query { limit: int = 20, page: int = 1, search: string? = none, owner: int }
+
+impl validation.Validate for Paging {
+  fn rules(): validation.Rules[Paging] {
+    validation.of(Paging)
+      >> field("limit") >> validation.within(1..=100)
+      >> field("page") >> at_least(1)
+      >> field("search") >> chars(2..)
+      >> done
+  }
+}
+
+fn listing(paging: Paging): string {
+  "owner {paging.owner}: page {paging.page}, {paging.limit} a page, search {paging.search ?? "-"}"
+}
+
+fn list(target: string): (int, string) {
+  sluss.app(none) >> sluss.get("/owners/:owner/items", listing) >> sluss.handler -> app
+  http.request(http.Get, target) >> app -> response
+  (response.status, response.body >> std.binary.to_text ?? "")
+}
+
+test "a Query struct is read from the path and the query, defaults filling what's left out" {
+  list("/owners/7/items") >> assert_eq((200, "\"owner 7: page 1, 20 a page, search -\""))
+  list("/owners/7/items?limit=5&page=2&search=lamp") >> assert_eq((200, "\"owner 7: page 2, 5 a page, search lamp\""))
+}
+
+test "a Query struct that breaks its rules is a 422, one that can't be read a 400" {
+  list("/owners/7/items?limit=500&page=0&search=x") -> (status, body)
+  status >> assert_eq(422)
+  body >> json.parse ?? json.Null -> problem
+  problem >> json.field("detail") ?>> json.as_text >> assert_eq("the query has 3 problems")
+  problem >> json.field("errors") ?>> json.as_array ?? [] >> for e { e >> json.field("path") ?>> json.as_text ?? "" }
+    >> assert_eq(["limit", "page", "search"])
+  list("/owners/7/items?limit=many") -> (bad, _)
+  bad >> assert_eq(400)
+}
+
+test "a Query struct's fields are the route's parameters in the document, with their rules" {
+  sluss.app(none) >> sluss.get("/owners/:owner/items", listing) >> sluss.openapi("Items", "1") -> doc
+  doc >> at(["paths", r"/owners/{owner}/items", "get", "parameters"]) -> parameters
+  parameters >> assert_eq("["
+    ++ "\{\"in\":\"query\",\"name\":\"limit\",\"required\":false,\"schema\":\{\"format\":\"int64\",\"maximum\":100,\"minimum\":1,\"type\":\"integer\"}},"
+    ++ "\{\"in\":\"query\",\"name\":\"page\",\"required\":false,\"schema\":\{\"format\":\"int64\",\"minimum\":1,\"type\":\"integer\"}},"
+    ++ "\{\"in\":\"query\",\"name\":\"search\",\"required\":false,\"schema\":\{\"anyOf\":[\{\"type\":\"string\"},\{\"type\":\"null\"}],\"minLength\":2}},"
+    ++ "\{\"in\":\"path\",\"name\":\"owner\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}}]")
+  doc >> at(["components", "schemas", "Paging"]) >> assert_eq("-")
+  doc >> at(["paths", r"/owners/{owner}/items", "get", "responses", "422", "description"])
+    >> assert_eq("\"the request breaks its rules\"")
 }

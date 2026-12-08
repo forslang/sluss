@@ -23,6 +23,8 @@
 #   `FromRequest` (`user: User`, from a token);
 # - a query parameter, for an `int`, `string`, `float` or `bool`, required,
 #   or none when absent if it is optional (`page: int?`);
+# - a struct deriving `Query`, its fields from the query string (and the
+#   path, for a field named like a route wildcard);
 # - the body, read as JSON, for a struct.
 #
 # What can't be read is answered 400 saying why. A body whose type
@@ -77,6 +79,13 @@ pub trait Problem {
 pub trait FromRequest {
   fn from_request(request: Request): Result[Self, Response]
 }
+
+# Derived by a struct whose fields are read from the query string (and a
+# field named like a route wildcard from the path), one parameter each,
+# not from the body: `struct Paging: sluss.Query { limit: int = 20 }`. A
+# field with a default or an optional type may be left out; its type is
+# an int, float, text or bool, optional or not.
+pub trait Query {}
 
 # Written before a type implementing FromRequest, how a request proves who
 # sent it, so the OpenAPI document marks the routes taking one as needing
@@ -184,6 +193,8 @@ pub struct ParamInfo {
   place: string
   type_name: string
   required: bool
+  # what its struct's validation rules check (a Query struct's fields)
+  constraints: [validation.Constraint] = []
 }
 
 # A response a route can give: its status ("200", or "default"), what it
@@ -300,15 +311,32 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
       []
     } -> services_of
     if type_name == "Request" || services_of >> length > 0 || reflect.implements(p.type, FromRequest) {
-      none
+      []
     } else "{pattern}/" >> strings.contains(":{p.name}/") || "{pattern}/" >> strings.contains("*{p.name}/") {
-      ParamInfo(name: p.name, place: "path", type_name: type_name, required: true)
+      [ParamInfo(name: p.name, place: "path", type_name: type_name, required: true)]
+    } else reflect.kind(p.type) == "struct" && reflect.implements(p.type, Query) {
+      # each field a parameter of its own
+      constraints_of(p.type) -> constraints
+      reflect.fields(p.type) >> for f {
+        if "{pattern}/" >> strings.contains(":{f.name}/") || "{pattern}/" >> strings.contains("*{f.name}/") {
+          "path"
+        } else {
+          "query"
+        } -> place
+        ParamInfo(
+          name: f.name,
+          place: place,
+          type_name: reflect.name(f.type),
+          required: place == "path" || (!reflect.has_default(f) && !reflect.is_optional(f.type)),
+          constraints: constraints >> for (path, c) { if path == f.name { c } },
+        )
+      }
     } else reflect.kind(p.type) == "struct" {
-      ParamInfo(name: p.name, place: "body", type_name: type_name, required: true)
+      [ParamInfo(name: p.name, place: "body", type_name: type_name, required: true)]
     } else {
-      ParamInfo(name: p.name, place: "query", type_name: type_name, required: !reflect.is_optional(p.type))
+      [ParamInfo(name: p.name, place: "query", type_name: type_name, required: !reflect.is_optional(p.type))]
     }
-  } -> params
+  } >> std.lists.flatten -> params
 
   # the structs and enums the route reads or gives, all the way down
   reflect.parameters(handler) >> for p {
@@ -319,7 +347,7 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
       []
     } -> services_of
     if reflect.kind(p.type) == "struct" && type_name != "Request" && services_of >> length == 0 &&
-      !reflect.implements(p.type, FromRequest) {
+      !reflect.implements(p.type, FromRequest) && !reflect.implements(p.type, Query) {
       types_of(p.type, [])
     } else {
       []
@@ -360,7 +388,7 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     if reflect.kind(p.type) == "struct" && reflect.implements(p.type, validation.Validate) { p.name }
   } -> validated
   if validated != [] {
-    answered >> push(ResponseInfo(status: "422", description: "the body breaks its rules", problem: true))
+    answered >> push(ResponseInfo(status: "422", description: "the request breaks its rules", problem: true))
   } else {
     answered
   } -> responses
@@ -632,7 +660,7 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
       ("name", Text(p.name)),
       ("in", Text(p.place)),
       ("required", Bool(p.required)),
-      ("schema", p.type_name >> schema_of(described)),
+      ("schema", p.type_name >> schema_of(described) >> constrained(p.constraints)),
     ])
   } -> parameters
   params >> std.lists.find(fn(p) { p.place == "body" }) -> body
@@ -922,7 +950,14 @@ pub fn serve_on[S](app: App[S], server: http.Server): Result[none, http.HttpErro
 # Every wildcard of the pattern is one of the handler's parameters, or
 # compiling stops at the route.
 fn check_route[F](comptime pattern: string, comptime handler: F) {
-  reflect.parameters(handler) >> for p { p.name } -> names
+  # a parameter's name, or a Query struct's fields'
+  reflect.parameters(handler) >> for p {
+    if reflect.kind(p.type) == "struct" && reflect.implements(p.type, Query) {
+      reflect.fields(p.type) >> for f { f.name }
+    } else {
+      [p.name]
+    }
+  } >> std.lists.flatten -> names
   pattern >> strings.split("/") >> for segment {
     if segment >> strings.starts_with(":") || segment >> strings.starts_with("*") {
       segment >> strings.replace(":", "") >> strings.replace("*", "")
@@ -984,13 +1019,19 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
       request >> query_bool(p.name)? ?? return Err(missing(p.name))
     } else type_name == "bool?" {
       request >> query_bool(p.name)?
+    } else reflect.kind(p.type) == "struct" && reflect.implements(p.type, Query) {
+      if reflect.implements(p.type, validation.Validate) {
+        request >> read_query(p.type)? >> checked(reflect.name(p.type), [], "query")?
+      } else {
+        request >> read_query(p.type)?
+      }
     } else reflect.kind(p.type) == "struct" {
       if !reflect.implements(p.type, std.json.Jsonable) {
         reflect.compile_error(
           "'{p.name}' is read from the body as JSON, so {type_name} must be Jsonable: struct {type_name}: json.Jsonable")
       }
       if reflect.implements(p.type, validation.Validate) {
-        request >> http.body_json? >> checked(reflect.name(p.type), types_of(p.type, []))?
+        request >> http.body_json? >> checked(reflect.name(p.type), types_of(p.type, []), "body")?
       } else {
         request >> http.body_json?
       }
@@ -1054,25 +1095,75 @@ fn problem_body(status: int, detail: string?, error: Json?): bytes {
   base ++ detailed ++ with_error >> std.json.object_of >> std.json.stringify >> bytes
 }
 
+# A Query struct read from the request: each field from the path when a
+# route wildcard has its name, else from the query string, a missing one
+# its default (or none when optional).
+fn read_query(request: Request, comptime t: type): Result[t, Response] {
+  Ok(reflect.make(t, fn(f) {
+    reflect.name(f.type) -> type_name
+    f.name -> name
+    if type_name == "int" {
+      if request.params >> has(name) {
+        request >> http.param_int(name)?
+      } else reflect.has_default(f) {
+        request >> http.query_int(name)? ?? reflect.default(f)
+      } else {
+        request >> http.query_int(name)? ?? return Err(missing(name))
+      }
+    } else type_name == "int?" {
+      request >> http.query_int(name)?
+    } else type_name == "string" {
+      if request.params >> has(name) {
+        request >> http.param(name)?
+      } else reflect.has_default(f) {
+        request >> query_text(name) ?? reflect.default(f)
+      } else {
+        request >> query_text(name) ?? return Err(missing(name))
+      }
+    } else type_name == "string?" {
+      request >> query_text(name)
+    } else type_name == "float" {
+      if reflect.has_default(f) {
+        request >> query_float(name)? ?? reflect.default(f)
+      } else {
+        request >> query_float(name)? ?? return Err(missing(name))
+      }
+    } else type_name == "float?" {
+      request >> query_float(name)?
+    } else type_name == "bool" {
+      if reflect.has_default(f) {
+        request >> query_bool(name)? ?? reflect.default(f)
+      } else {
+        request >> query_bool(name)? ?? return Err(missing(name))
+      }
+    } else type_name == "bool?" {
+      request >> query_bool(name)?
+    } else {
+      reflect.compile_error(
+        "{reflect.name(t)}'s '{name}' is read from the query, so it is an int, float, string or bool, not {type_name}")
+    }
+  }))
+}
+
 # A body checked with its type's rules: itself, or a 422 listing every
 # problem, each at its path as JSON writes it (`address.zipCode`).
-fn checked[T: validation.Validate](body: T, start: string, types: [TypeInfo]): Result[T, Response] {
-  body >> validation.valid >> match {
+fn checked[T: validation.Validate](value: T, start: string, types: [TypeInfo], what: string): Result[T, Response] {
+  value >> validation.valid >> match {
     Ok(valid) { Ok(valid) }
     Err(problems) {
       problems >> for p { p with(path: p.path >> json_path(start, types)) } -> shown
-      Err(shown >> unprocessable)
+      Err(shown >> unprocessable(what))
     }
   }
 }
 
-fn unprocessable(problems: [validation.Invalid]): Response {
+fn unprocessable(problems: [validation.Invalid], what: string): Response {
   problems >> length -> count
   [
     ("type", Text("about:blank")),
     ("title", Text(422 >> title)),
     ("status", Int(422)),
-    ("detail", Text(if count == 1 { "the body has a problem" } else { "the body has {count} problems" })),
+    ("detail", Text(if count == 1 { "the {what} has a problem" } else { "the {what} has {count} problems" })),
     ("errors", Array(problems >> for p {
       std.json.object_of([("path", Text(p.path)), ("message", Text(p.message))])
     })),
