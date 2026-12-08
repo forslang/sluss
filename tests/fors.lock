@@ -3,3 +3,8 @@
 
 [sluss]
 path = ..
+
+[validation]
+version = 0.1.0
+git = https://github.com/forslang/validation
+commit = a8c85c628632d026c141182a7abe6fbf7768bd2b

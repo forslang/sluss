@@ -113,6 +113,48 @@ and 405) becomes a problem with its text as `detail`. `sluss.problem(401, "sign 
 one directly. A crash inside a handler is a bare 500, its details written to stderr only.
 The OpenAPI document describes error responses with a `Problem` schema.
 
+## Validation
+
+A body whose type has rules from the
+[validation](https://github.com/forslang/validation) package is checked before the handler
+runs, so the handler only ever gets a valid value. Give the type its rules once, by
+implementing `validation.Validate`:
+
+```fors fragment
+use pkg.validation
+use pkg.validation.{at_least, chars, done, email, field}
+
+struct NewUser: json.Jsonable { user_name: string, email: string, age: int }
+
+impl validation.Validate for NewUser {
+  fn rules(): validation.Rules[NewUser] {
+    validation.of(NewUser)
+      >> field("user_name") >> chars(2..=20)
+      >> field("email") >> email
+      >> field("age") >> at_least(13)
+      >> done
+  }
+}
+
+fn create_user(user: NewUser, store: Store): Result[User, ApiError] { … }
+```
+
+A body that breaks its rules is answered 422 with every problem at once, each at its path as
+the JSON names it (`userName` under `@json.Names(fields: json.Camel)`, `address.zip`,
+`lines[1].amount`):
+
+```json
+{"type": "about:blank", "title": "Unprocessable Content", "status": 422,
+ "detail": "the body has 2 problems",
+ "errors": [{"path": "user_name", "message": "has 1 characters, not from 2 to 20"},
+            {"path": "age", "message": "is 7, less than 13"}]}
+```
+
+A body that isn't JSON, or isn't the type's shape, is still a 400. The OpenAPI document
+describes what the rules check on each field (`minLength`, `maxLength`, `minimum`,
+`maximum`, `minItems`, `maxItems`, `format: email`, `enum`) and lists the 422 for routes whose
+body has rules. Rules on query and path parameters aren't supported yet.
+
 ## Serving
 
 `sluss.serve(app, 8080)` listens on this machine only (`127.0.0.1`). To be reachable from

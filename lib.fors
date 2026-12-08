@@ -25,10 +25,15 @@
 #   or none when absent if it is optional (`page: int?`);
 # - the body, read as JSON, for a struct.
 #
-# What can't be read is answered 400 saying why. The result is, by its
-# type: a `Response` as it is, `none` as 204, a `Result` whose `Ok` is
-# answered as below and whose `Err` is a `Problem` (its status, the error
-# as JSON), and anything else Jsonable as 200 with JSON.
+# What can't be read is answered 400 saying why. A body whose type
+# implements `validation.Validate` (the forslang/validation package) is
+# checked with its rules first, a broken one answered 422 with every
+# problem.
+#
+# The result is, by its type: a `Response` as it is, `none` as 204, a
+# `Result` whose `Ok` is answered as below and whose `Err` is a `Problem`
+# (its status, the error as JSON), and anything else Jsonable as 200 with
+# JSON.
 #
 # `sluss.group("/users/:user", fn(users) { … })` puts routes under a prefix,
 # with middleware of their own.
@@ -37,6 +42,7 @@
 # gives it, `sluss.with_openapi` serves it, and `sluss.with_docs` serves a
 # page showing it.
 
+use pkg.validation
 use std.http
 use std.http.{Handler, Request, Response}
 use std.io.console
@@ -158,6 +164,9 @@ pub struct FieldInfo {
   name: string
   type_name: string
   required: bool
+  # its name in Fors, and what its type's validation rules check
+  fors_name: string = ""
+  constraints: [validation.Constraint] = []
 }
 
 # A case of an enum whose cases hold values: its name in JSON, and its
@@ -344,6 +353,16 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     [ResponseInfo(status: "200", description: "done", type_name: reflect.name(parts >> std.lists.first))] ++ failures
   } else {
     [ResponseInfo(status: "200", description: "done", type_name: returned_name)]
+  } -> answered
+
+  # a body with validation rules may break them
+  reflect.parameters(handler) >> for p {
+    if reflect.kind(p.type) == "struct" && reflect.implements(p.type, validation.Validate) { p.name }
+  } -> validated
+  if validated != [] {
+    answered >> push(ResponseInfo(status: "422", description: "the body breaks its rules", problem: true))
+  } else {
+    answered
   } -> responses
 
   reflect.attribute(handler, Doc) ?? Doc() -> doc
@@ -411,9 +430,55 @@ fn time_info(comptime t: type): TypeInfo {
   }
 }
 
+# What a type's validation rules check, field by field (none without
+# rules).
+fn constraints_of(comptime t: type): [(string, validation.Constraint)] {
+  if reflect.implements(t, validation.Validate) {
+    validation.rules() -> rules: validation.Rules[t]
+    rules >> validation.constraints
+  } else {
+    []
+  }
+}
+
+# A schema with what the rules check added to it (`minLength`, `maximum`).
+fn constrained(schema: Json, constraints: [validation.Constraint]): Json {
+  schema >> std.json.as_object ?? [:] -> mut entries
+  constraints >> for c {
+    c >> match {
+      validation.NotBlank { [("minLength", Int(1))] }
+      validation.Chars(min, max) { bounds("minLength", "maxLength", min, max) }
+      validation.Items(min, max) { bounds("minItems", "maxItems", min, max) }
+      validation.AtLeast(value) { if value >> number -> n { [("minimum", n)] } else { [] } }
+      validation.AtMost(value) { if value >> number -> n { [("maximum", n)] } else { [] } }
+      validation.Email { [("format", Text("email"))] }
+      validation.OneOf(values) { [("enum", Array(values >> for v { v >> number ?? (v >> plain) }))] }
+    } >> for (key, value) { entries >> set(key, value) => entries }
+  }
+  Object(entries)
+}
+
+fn bounds(low_key: string, high_key: string, low: int?, high: int?): [(string, Json)] {
+  [if low -> l { (low_key, Int(l)) }, if high -> h { (high_key, Int(h)) }] >> for b { b }
+}
+
+# A bound written as text, as the number it is, or none for one that isn't
+# (a date).
+fn number(text: string): Json? {
+  text >> parse_int >> match {
+    Ok(n) { Int(n) }
+    Err(_) { text >> parse_float >> match { Ok(f) { Float(f) } Err(_) { none } } }
+  }
+}
+
+fn plain(text: string): Json {
+  if text == "true" { Bool(true) } else text == "false" { Bool(false) } else { Text(text) }
+}
+
 # A struct's or enum's schema as its JSON is written.
 fn info_of(comptime t: type): TypeInfo {
   reflect.attribute(t, std.json.Names) ?? std.json.Names() -> names
+  constraints_of(t) -> constraints
   TypeInfo(
     name: reflect.name(t),
     kind: reflect.kind(t),
@@ -426,6 +491,8 @@ fn info_of(comptime t: type): TypeInfo {
             name: key.name ?? std.json.styled(f.name, names.fields),
             type_name: reflect.name(f.type),
             required: !reflect.has_default(f) && !reflect.is_optional(f.type),
+            fors_name: f.name,
+            constraints: constraints >> for (path, c) { if path == f.name { c } },
           )
         }
       }
@@ -582,6 +649,8 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
       } else {
         [("content", json_content(type_name >> schema_of(described)))]
       }
+    } else first.problem {
+      [("content", problem_content(none))]
     } else {
       []
     }) -> entries
@@ -649,6 +718,17 @@ fn problem_schema(): Json {
       ("status", std.json.object_of([("type", Text("integer"))])),
       ("detail", std.json.object_of([("type", Text("string"))])),
       ("error", std.json.object_of([])),
+      ("errors", std.json.object_of([
+        ("type", Text("array")),
+        ("items", std.json.object_of([
+          ("type", Text("object")),
+          ("properties", std.json.object_of([
+            ("path", std.json.object_of([("type", Text("string"))])),
+            ("message", std.json.object_of([("type", Text("string"))])),
+          ])),
+          ("required", Array([Text("path"), Text("message")])),
+        ])),
+      ])),
     ])),
     ("required", Array([Text("type"), Text("title"), Text("status")])),
   ])
@@ -672,7 +752,9 @@ fn type_schema(info: TypeInfo, described: Set[string]): Json {
   } else info.kind == "struct" {
     std.json.object_of([
       ("type", Text("object")),
-      ("properties", info.fields >> for f { (f.name, f.type_name >> schema_of(described)) } >> std.json.object_of),
+      ("properties", info.fields >> for f {
+        (f.name, f.type_name >> schema_of(described) >> constrained(f.constraints))
+      } >> std.json.object_of),
       ("required", Array(info.fields >> std.lists.filter(fn(f) { f.required }) >> for f { Text(f.name) })),
     ])
   } else info.plain {
@@ -907,7 +989,11 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
         reflect.compile_error(
           "'{p.name}' is read from the body as JSON, so {type_name} must be Jsonable: struct {type_name}: json.Jsonable")
       }
-      request >> http.body_json?
+      if reflect.implements(p.type, validation.Validate) {
+        request >> http.body_json? >> checked(reflect.name(p.type), types_of(p.type, []))?
+      } else {
+        request >> http.body_json?
+      }
     } else {
       reflect.compile_error(
         "sluss can't tell where '{p.name}' comes from: a {type_name} isn't a route wildcard, a service, a query parameter or a body")
@@ -966,6 +1052,71 @@ fn problem_body(status: int, detail: string?, error: Json?): bytes {
   if detail -> d { [("detail", Text(d))] } else { [] } -> detailed
   if error -> e { [("error", e)] } else { [] } -> with_error
   base ++ detailed ++ with_error >> std.json.object_of >> std.json.stringify >> bytes
+}
+
+# A body checked with its type's rules: itself, or a 422 listing every
+# problem, each at its path as JSON writes it (`address.zipCode`).
+fn checked[T: validation.Validate](body: T, start: string, types: [TypeInfo]): Result[T, Response] {
+  body >> validation.valid >> match {
+    Ok(valid) { Ok(valid) }
+    Err(problems) {
+      problems >> for p { p with(path: p.path >> json_path(start, types)) } -> shown
+      Err(shown >> unprocessable)
+    }
+  }
+}
+
+fn unprocessable(problems: [validation.Invalid]): Response {
+  problems >> length -> count
+  [
+    ("type", Text("about:blank")),
+    ("title", Text(422 >> title)),
+    ("status", Int(422)),
+    ("detail", Text(if count == 1 { "the body has a problem" } else { "the body has {count} problems" })),
+    ("errors", Array(problems >> for p {
+      std.json.object_of([("path", Text(p.path)), ("message", Text(p.message))])
+    })),
+  ] >> std.json.object_of >> std.json.stringify >> bytes -> body
+  Response(status: 422, headers: ["content-type": ProblemType], body: body)
+}
+
+# A path of Fors fields (`home_address.zip_code`, `items[2].user_name`) as
+# the JSON names them, through the types it goes through; a part that
+# isn't a field (a rule's own path) is kept as it is, as is what follows.
+fn json_path(path: string, start: string, types: [TypeInfo]): string {
+  start -> mut current
+  true -> mut known
+  path >> strings.split(".") >> for segment {
+    segment >> strings.split_once("[") -> split
+    if split -> (name, rest) { (name, "[" ++ rest) } else { (segment, "") } -> (name, index)
+    if known { types >> field_named(current, name) } else { none } -> found
+    if found -> f {
+      f.type_name >> base_type => current
+      f.name ++ index
+    } else {
+      false => known
+      segment
+    }
+  } >> strings.join(".")
+}
+
+fn field_named(types: [TypeInfo], type_name: string, name: string): FieldInfo? {
+  types >> std.lists.find(fn(t) { t.name == type_name }) ?>> then info {
+    info.fields >> std.lists.find(fn(f) { f.fors_name == name })
+  }
+}
+
+# A type's name without what wraps it: `[Address?]` is Address.
+fn base_type(name: string): string {
+  if name >> strings.ends_with("?") {
+    name >> slice(0..(name >> length) - 1) >> base_type
+  } else name >> strings.starts_with("Set[") {
+    name >> slice(4..(name >> length) - 1) >> base_type
+  } else name >> strings.starts_with("[") {
+    name >> slice(1..(name >> length) - 1) >> base_type
+  } else {
+    name
+  }
 }
 
 # An error answered as plain text (a 400 sluss writes, a FromRequest's

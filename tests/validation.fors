@@ -1,0 +1,104 @@
+# A body whose type has validation rules is checked before the handler,
+# every problem answered at once, at the paths the JSON uses.
+
+use pkg.sluss
+use pkg.validation
+use pkg.validation.{at_least, chars, done, each, email, field, items, nested, not_blank}
+use std.http
+use std.http.{Request}
+use std.json
+
+struct Address: json.Jsonable { street: string, zip_code: string }
+
+impl validation.Validate for Address {
+  fn rules(): validation.Rules[Address] {
+    validation.of(Address) >> field("zip_code") >> chars(5..=5) >> done
+  }
+}
+
+struct Line: json.Jsonable { product_name: string, amount: int }
+
+impl validation.Validate for Line {
+  fn rules(): validation.Rules[Line] {
+    validation.of(Line) >> field("product_name") >> not_blank >> field("amount") >> at_least(1) >> done
+  }
+}
+
+@json.Names(fields: json.Camel)
+struct NewOrder: json.Jsonable {
+  user_name: string
+  email: string
+  home_address: Address
+  lines: [Line] = []
+}
+
+impl validation.Validate for NewOrder {
+  fn rules(): validation.Rules[NewOrder] {
+    validation.of(NewOrder)
+      >> field("user_name") >> chars(2..=20)
+      >> field("email") >> email
+      >> field("home_address") >> nested(validation.rules)
+      >> field("lines") >> items(1..=3) >> each(validation.rules)
+      >> done
+  }
+}
+
+fn order(o: NewOrder): string { "order for {o.user_name}" }
+
+fn post(body: string): (int, string) {
+  sluss.app(none) >> sluss.post("/orders", order) >> sluss.handler -> app
+  http.request(http.Post, "/orders") with(body: body >> bytes) >> app -> response
+  (response.status, response.body >> std.binary.to_text ?? "")
+}
+
+test "a valid body reaches the handler" {
+  post("""
+    \{"userName": "Ada", "email": "ada@example.com", "homeAddress": \{"street": "x", "zip_code": "12345"},
+     "lines": [\{"product_name": "lamp", "amount": 1}]}
+    """) >> assert_eq((200, "\"order for Ada\""))
+}
+
+test "every problem is answered at once, with its path as the JSON names it" {
+  post("""
+    \{"userName": "A", "email": "ada", "homeAddress": \{"street": "x", "zip_code": "1"},
+     "lines": [\{"product_name": "lamp", "amount": 1}, \{"product_name": " ", "amount": 0}]}
+    """) -> (status, body)
+  status >> assert_eq(422)
+  body >> json.parse ?? json.Null -> problem
+  problem >> json.field("detail") ?>> json.as_text >> assert_eq("the body has 5 problems")
+  problem >> json.field("errors") ?>> json.as_array ?? [] >> for e {
+    "{e >> json.field("path") ?>> json.as_text ?? ""}: {e >> json.field("message") ?>> json.as_text ?? ""}"
+  } >> assert_eq([
+    "userName: has 1 characters, not from 2 to 20",
+    "email: isn't an email address",
+    "homeAddress.zip_code: has 1 characters, not from 5 to 5",
+    "lines[1].product_name: is blank",
+    "lines[1].amount: is 0, less than 1",
+  ])
+}
+
+test "a body that isn't what was wanted is still a 400" {
+  post("\{}") -> (status, _)
+  status >> assert_eq(400)
+}
+
+fn at(doc: json.Json, keys: [string]): string {
+  doc -> mut here
+  keys >> for key { here >> json.field(key) ?? return "-" => here }
+  here >> json.stringify
+}
+
+test "the document holds what the rules check, and the 422" {
+  sluss.app(none) >> sluss.post("/orders", order) >> sluss.openapi("Orders", "1") -> doc
+  doc >> at(["components", "schemas", "NewOrder", "properties", "userName"])
+    >> assert_eq("\{\"maxLength\":20,\"minLength\":2,\"type\":\"string\"}")
+  doc >> at(["components", "schemas", "NewOrder", "properties", "email"]) >> assert_eq("\{\"format\":\"email\",\"type\":\"string\"}")
+  doc >> at(["components", "schemas", "NewOrder", "properties", "lines", "minItems"]) >> assert_eq("1")
+  doc >> at(["components", "schemas", "NewOrder", "properties", "lines", "maxItems"]) >> assert_eq("3")
+  doc >> at(["components", "schemas", "Address", "properties", "zip_code"])
+    >> assert_eq("\{\"maxLength\":5,\"minLength\":5,\"type\":\"string\"}")
+  doc >> at(["components", "schemas", "Line", "properties", "amount"])
+    >> assert_eq("\{\"format\":\"int64\",\"minimum\":1,\"type\":\"integer\"}")
+  doc >> at(["paths", "/orders", "post", "responses", "422", "description"]) >> assert_eq("\"the body breaks its rules\"")
+  doc >> at(["components", "schemas", "Problem", "properties", "errors", "type"]) >> assert_eq("\"array\"")
+}
