@@ -60,6 +60,10 @@ error: the route /users/:idd has 'idd', but get_user has no parameter named so
    │      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ```
 
+Mistakes in what a handler takes or gives are compile errors at the route too: a body type
+that isn't Jsonable, an error type without a `sluss.Problem` impl, a result that can't be
+answered as JSON.
+
 ## Results
 
 | Result | Response |

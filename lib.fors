@@ -130,7 +130,7 @@ fn check_route[F](comptime pattern: string, comptime handler: F) {
   } -> wildcards
   wildcards >> for wildcard {
     if !(names >> has(wildcard)) {
-      reflect.compile_error("the route {pattern} has '{wildcard}', but {reflect.name(handler)} has no parameter named so")
+      reflect.compile_error("the route {pattern} has '{wildcard}', but '{reflect.name(handler)}' has no parameter named so")
     }
   }
 }
@@ -140,7 +140,11 @@ fn check_route[F](comptime pattern: string, comptime handler: F) {
 fn answer[S, F](services: S, request: Request, comptime pattern: string, comptime handler: F): Result[Response, Response] {
   reflect.call(handler, fn(p) {
     reflect.name(p.type) -> type_name
-    reflect.fields(S) >> for f { if reflect.name(f.type) == type_name { f } } -> services_of
+    if reflect.kind(S) == "struct" {
+      reflect.fields(S) >> for f { if reflect.name(f.type) == type_name { f } }
+    } else {
+      []
+    } -> services_of
     if type_name == "Request" {
       request
     } else "{pattern}/" >> strings.contains(":{p.name}/") || "{pattern}/" >> strings.contains("*{p.name}/") {
@@ -170,6 +174,10 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
     } else type_name == "bool?" {
       request >> query_bool(p.name)?
     } else reflect.kind(p.type) == "struct" {
+      if !reflect.implements(p.type, std.json.Jsonable) {
+        reflect.compile_error(
+          "'{p.name}' is read from the body as JSON, so {type_name} must be Jsonable: struct {type_name}: json.Jsonable")
+      }
       request >> http.body_json?
     } else {
       reflect.compile_error(
@@ -183,11 +191,27 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
   } else returned == "none" {
     Ok(Response(status: 204))
   } else returned == "Result" {
+    reflect.arguments(reflect.returns(handler)) -> parts
+    reflect.name(parts >> std.lists.first) -> ok_name
+    reflect.name(parts >> last) -> error_name
+    if !reflect.implements(parts >> std.lists.first, std.json.Jsonable) {
+      reflect.compile_error("'{reflect.name(handler)}' succeeds with {ok_name}, which must be Jsonable to be answered")
+    }
+    if !reflect.implements(parts >> last, Problem) {
+      reflect.compile_error(
+        "'{reflect.name(handler)}' fails with {error_name}, which needs a status: impl sluss.Problem for {error_name}")
+    }
+    if !reflect.implements(parts >> last, std.json.Jsonable) {
+      reflect.compile_error("'{reflect.name(handler)}' fails with {error_name}, which must be Jsonable to be answered")
+    }
     result >> match {
       Ok(value) { Ok(http.json(value)) }
       Err(problem) { Err(problem >> problem_response) }
     }
   } else {
+    if !reflect.implements(reflect.returns(handler), std.json.Jsonable) {
+      reflect.compile_error("'{reflect.name(handler)}' gives {returned}, which must be Jsonable to be answered")
+    }
     Ok(http.json(result))
   }
 }
