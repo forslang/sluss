@@ -277,3 +277,39 @@ test "a document without Auth has no security schemes" {
   sluss.app(none) >> sluss.get("/shape", shape) >> sluss.openapi("Auth", "1") >> at(["components", "securitySchemes"])
     >> assert_eq("-")
 }
+
+@sluss.Doc(errors: ["Missing"], headers: ["x-total-count": "how many items there are in all"])
+fn only_missing(id: int, store: Store): Result[sluss.Answer[Item], Failure] {
+  store.items >> get(id) ?? return Err(Missing) -> found
+  Ok(found >> sluss.answer >> sluss.with_header("X-Total-Count", "1"))
+}
+
+test "a handler's Doc says which errors it gives and what headers it has" {
+  sluss.app(Services(store: Store())) >> sluss.get("/items/:id", only_missing) >> sluss.openapi("Items", "1") -> doc
+  doc >> at(["paths", r"/items/{id}", "get", "responses", "404", "description"]) >> assert_eq("\"Missing\"")
+  doc >> at(["paths", r"/items/{id}", "get", "responses", "409"]) >> assert_eq("-")
+  doc >> at(["paths", r"/items/{id}", "get", "responses", "200", "headers"])
+    >> assert_eq("\{\"x-total-count\":\{\"description\":\"how many items there are in all\",\"schema\":\{\"type\":\"string\"}}}")
+  doc >> at(["paths", r"/items/{id}", "get", "responses", "200", "content", "application/json", "schema"])
+    >> assert_eq("\{\"$ref\":\"#/components/schemas/Item\"}")
+}
+
+test "an Answer is answered as its value, with its headers and status" {
+  sluss.app(Services(store: Store(items: [1: Item(id: 1, name: "lamp")])))
+    >> sluss.get("/items/:id", only_missing)
+    >> sluss.get("/made", made)
+    >> sluss.handler -> app
+  std.http.request(std.http.Get, "/items/1") >> app -> found
+  found.status >> assert_eq(200)
+  found.headers >> get("x-total-count") >> assert_eq("1")
+  found.body >> std.binary.to_text ?? "" >> json.parse ?? json.Null >> at(["name"]) >> assert_eq("\"lamp\"")
+  std.http.request(std.http.Get, "/items/9") >> app -> missing
+  missing.status >> assert_eq(404)
+  std.http.request(std.http.Get, "/made") >> app -> created
+  created.status >> assert_eq(201)
+  created.headers >> get("location") >> assert_eq("/items/2")
+}
+
+fn made(): sluss.Answer[Item] {
+  Item(id: 2, name: "desk") >> sluss.answer >> sluss.with_status(201) >> sluss.with_header("Location", "/items/2")
+}

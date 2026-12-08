@@ -149,6 +149,39 @@ pub struct Doc {
   summary: string? = none
   description: string? = none
   deprecated: bool = false
+  # the cases of its error type it can fail with (by name, checked while
+  # compiling); every case when none
+  errors: [string]? = none
+  # the headers its answer has, each with what it says
+  headers: [string: string] = [:]
+}
+
+# A handler's answer with more than its value: another status than 200,
+# or headers. It is answered as its value would be, as JSON:
+#
+#     fn list_items(store: Store): sluss.Answer[[Item]] {
+#       store.items >> sluss.answer >> sluss.with_header("x-total-count", "{store.total}")
+#     }
+pub struct Answer[T] {
+  value: T
+  status: int = 200
+  headers: [string: string] = [:]
+}
+
+# The value as an answer, 200 with no headers of its own.
+pub fn answer[T](value: T): Answer[T] { Answer(value: value) }
+
+# The answer with a header (its name in lower case).
+pub fn with_header[T](answer: Answer[T], name: string, value: string): Answer[T] {
+  answer with(headers: answer.headers >> set(name >> strings.lower, value))
+}
+
+# The answer with another status.
+pub fn with_status[T](answer: Answer[T], status: int): Answer[T] { answer with(status: status) }
+
+fn answered[T: std.json.Jsonable](answer: Answer[T]): Response {
+  answer.headers >> std.maps.entries >> std.lists.fold(answer.value >> http.json >> http.with_status(answer.status),
+    fn(response, (name, value)) { response >> http.with_header(name, value) })
 }
 
 # A struct or enum a route reads or gives, as reflection saw it.
@@ -205,6 +238,8 @@ pub struct ResponseInfo {
   type_name: string? = none
   # an error, answered as a problem holding it
   problem: bool = false
+  # its headers, each with what it says
+  headers: [string: string] = [:]
 }
 
 # An API whose handlers can ask for any of the services' fields by type.
@@ -254,7 +289,7 @@ pub fn on[S, F](app: App[S], comptime method: string, comptime pattern: string, 
   ) -> operation
   app with(
     router: app.router >> http.route("{method} {path}", fn(request) {
-      answer(services, request, pattern, handler) >> http.either
+      respond(services, request, pattern, handler) >> http.either
     }),
     operations: app.operations >> push(operation),
   )
@@ -355,32 +390,51 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
   } >> std.lists.flatten -> body_types
   types_of(reflect.returns(handler), []) -> result_types
 
+  reflect.attribute(handler, Doc) ?? Doc() -> doc
   reflect.returns(handler) -> returned
   reflect.name(returned) -> returned_name
   if returned_name == "Response" {
-    [ResponseInfo(status: "default", description: "the handler's response")]
+    [ResponseInfo(status: "default", description: "the handler's response", headers: doc.headers)]
   } else returned_name == "none" {
-    [ResponseInfo(status: "204", description: "done")]
+    [ResponseInfo(status: "204", description: "done", headers: doc.headers)]
+  } else returned_name == "Answer" {
+    [ResponseInfo(status: "200", description: "done", type_name: reflect.name(reflect.arguments(returned) >> std.lists.first),
+      headers: doc.headers)]
   } else returned_name == "Result" {
     reflect.arguments(returned) -> parts
     parts >> last -> failure
+    parts >> std.lists.first -> success
     if reflect.kind(failure) == "enum" && reflect.is_plain(failure) && reflect.implements(failure, Problem) {
       reflect.attribute(failure, std.json.Names) ?? std.json.Names() -> names
+      reflect.cases(failure) >> for c { c.name } -> case_names
+      # the cases the handler says it fails with, each one of them
+      if doc.errors -> wanted {
+        wanted >> for name {
+          if !(case_names >> has(name)) {
+            reflect.compile_error(
+              "'{reflect.name(handler)}' says it fails with '{name}', which isn't a case of {reflect.name(failure)}")
+          }
+        }
+      }
+      doc.errors ?? case_names -> shown
       reflect.cases(failure) >> for c {
-        reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
-        ResponseInfo(
-          status: "{reflect.make(c, fn(_v) { none }) >> status}",
-          description: key.name ?? std.json.styled(c.name, names.cases),
-          type_name: reflect.name(failure),
-          problem: true,
-        )
+        if shown >> has(c.name) {
+          reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+          ResponseInfo(
+            status: "{reflect.make(c, fn(_v) { none }) >> status}",
+            description: key.name ?? std.json.styled(c.name, names.cases),
+            type_name: reflect.name(failure),
+            problem: true,
+          )
+        }
       }
     } else {
       [ResponseInfo(status: "default", description: "an error", type_name: reflect.name(failure), problem: true)]
     } -> failures
-    [ResponseInfo(status: "200", description: "done", type_name: reflect.name(parts >> std.lists.first))] ++ failures
+    if reflect.name(success) == "Answer" { reflect.arguments(success) >> std.lists.first } else { success } -> answered_type
+    [ResponseInfo(status: "200", description: "done", type_name: reflect.name(answered_type), headers: doc.headers)] ++ failures
   } else {
-    [ResponseInfo(status: "200", description: "done", type_name: returned_name)]
+    [ResponseInfo(status: "200", description: "done", type_name: returned_name, headers: doc.headers)]
   } -> answered
 
   # a body with validation rules may break them
@@ -393,7 +447,6 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     answered
   } -> responses
 
-  reflect.attribute(handler, Doc) ?? Doc() -> doc
   reflect.parameters(handler) >> for p {
     if reflect.kind(p.type) != "other" && reflect.implements(p.type, FromRequest) && reflect.has(p.type, Auth) {
       reflect.attribute(p.type, Auth) ?? Auth() -> auth
@@ -671,6 +724,13 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
   by_status >> std.maps.entries >> for (status, all) {
     all >> std.lists.first ?? ResponseInfo(status: status, description: "") -> first
     [("description", Text(all >> for r { r.description } >> strings.join(", ")))] ++
+      (if first.headers != [:] {
+      [("headers", first.headers >> std.maps.entries >> for (name, said) {
+        (name, std.json.object_of([("description", Text(said)), ("schema", std.json.object_of([("type", Text("string"))]))]))
+      } >> std.json.object_of)]
+    } else {
+      []
+    }) ++
       (if first.type_name -> type_name {
       if first.problem {
         [("content", problem_content(type_name >> schema_of(described)))]
@@ -972,7 +1032,7 @@ fn check_route[F](comptime pattern: string, comptime handler: F) {
 
 # The handler called with each parameter read from where it comes from,
 # and its result as a response.
-fn answer[S, F](services: S, request: Request, comptime pattern: string, comptime handler: F): Result[Response, Response] {
+fn respond[S, F](services: S, request: Request, comptime pattern: string, comptime handler: F): Result[Response, Response] {
   reflect.call(handler, fn(p) {
     reflect.name(p.type) -> type_name
     if reflect.kind(S) == "struct" {
@@ -1046,11 +1106,24 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
     Ok(result)
   } else returned == "none" {
     Ok(Response(status: 204))
+  } else returned == "Answer" {
+    reflect.arguments(reflect.returns(handler)) >> std.lists.first -> value_type
+    if !reflect.implements(value_type, std.json.Jsonable) {
+      reflect.compile_error(
+        "'{reflect.name(handler)}' answers with {reflect.name(value_type)}, which must be Jsonable to be answered")
+    }
+    Ok(result >> answered)
   } else returned == "Result" {
     reflect.arguments(reflect.returns(handler)) -> parts
     reflect.name(parts >> std.lists.first) -> ok_name
     reflect.name(parts >> last) -> error_name
-    if !reflect.implements(parts >> std.lists.first, std.json.Jsonable) {
+    if ok_name == "Answer" {
+      reflect.arguments(parts >> std.lists.first) >> std.lists.first -> value_type
+      if !reflect.implements(value_type, std.json.Jsonable) {
+        reflect.compile_error(
+          "'{reflect.name(handler)}' answers with {reflect.name(value_type)}, which must be Jsonable to be answered")
+      }
+    } else !reflect.implements(parts >> std.lists.first, std.json.Jsonable) {
       reflect.compile_error("'{reflect.name(handler)}' succeeds with {ok_name}, which must be Jsonable to be answered")
     }
     if !reflect.implements(parts >> last, Problem) {
@@ -1060,9 +1133,16 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
     if !reflect.implements(parts >> last, std.json.Jsonable) {
       reflect.compile_error("'{reflect.name(handler)}' fails with {error_name}, which must be Jsonable to be answered")
     }
-    result >> match {
-      Ok(value) { Ok(http.json(value)) }
-      Err(problem) { Err(problem >> problem_response) }
+    if ok_name == "Answer" {
+      result >> match {
+        Ok(value) { Ok(value >> answered) }
+        Err(problem) { Err(problem >> problem_response) }
+      }
+    } else {
+      result >> match {
+        Ok(value) { Ok(http.json(value)) }
+        Err(problem) { Err(problem >> problem_response) }
+      }
     }
   } else {
     if !reflect.implements(reflect.returns(handler), std.json.Jsonable) {

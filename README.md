@@ -96,7 +96,19 @@ Such a parameter is neither a query parameter nor the body in the OpenAPI docume
 | `http.Response` | as it is |
 | `none` | 204 |
 | `Result[T, E]` | `Ok` as below; `Err` as a problem with `E`'s `sluss.Problem` status, the error under `error` |
+| `sluss.Answer[T]` | its value as JSON, with its status (200 unless set) and headers |
 | anything else Jsonable | 200 with JSON |
+
+`sluss.Answer` is for an answer with more than its value, and keeps the value's type, so the
+OpenAPI document still describes it (a raw `http.Response` can only be described as any
+response). It works inside a `Result` too:
+
+```fors fragment
+fn create_item(item: NewItem, store: Store): Result[sluss.Answer[Item], ApiError] {
+  store >> add(item)? -> made
+  Ok(made >> sluss.answer >> sluss.with_status(201) >> sluss.with_header("Location", "/items/{made.id}"))
+}
+```
 
 ## Errors
 
@@ -221,9 +233,17 @@ fn me(user: User): User { user }
 
 `sluss.Basic` is the other scheme in `Authorization`; `sluss.Header` and `sluss.Cookie` name
 theirs, `@sluss.Auth(scheme: sluss.Header, name: "X-Api-Key")`. `@sluss.Auth` only describes:
-checking the request is still `from_request`'s work. What the document doesn't hold yet: an
-`Err` lists every case of its enum, not only those the handler can return, and a handler
-returning a `Response` is described as giving any response.
+checking the request is still `from_request`'s work.
+
+`@sluss.Doc` also says what the document can't see by itself: `errors` lists the cases of
+the handler's error enum it can actually fail with (every case without it; a name that isn't
+a case is a compile error at the route), and `headers` the headers its answer has, each with
+what it says:
+
+```fors fragment
+@sluss.Doc(errors: ["NotFound"], headers: ["x-total-count": "how many items there are in all"])
+fn list_items(paging: Paging, store: Store): Result[sluss.Answer[[Item]], ApiError] { … }
+```
 
 ## Route groups
 
