@@ -56,9 +56,21 @@ fn make_app(): http.Handler {
 
 fn ask(request: Request): string {
   make_app() -> app
-  request >> app -> response
+  request >> app >> shown
+}
+
+# A response as its status and body, or for a problem its detail (or its
+# error, as JSON).
+fn shown(response: Response): string {
   response.body >> std.binary.to_text ?? "" -> body
-  "{response.status} {body}"
+  if response.headers >> get_or("content-type", "") == "application/problem+json" {
+    body >> json.parse ?? json.Null -> problem
+    problem >> json.field("detail") ?>> json.as_text -> detail
+    problem >> json.field("error") ?>> json.stringify -> error
+    "{response.status} problem: {detail ?? error ?? ""}"
+  } else {
+    "{response.status} {body}"
+  }
 }
 
 fn ask_get(target: string): string { http.request(http.Get, target) >> ask }
@@ -67,27 +79,27 @@ fn ask_post(target: string, body: string): string { http.request(http.Post, targ
 
 test "a route wildcard is read as its parameter's type" {
   ask_get("/items/1") >> assert_eq("200 \{\"id\":1,\"name\":\"lamp\"}")
-  ask_get("/items/x") >> assert_eq("400 'id' must be a whole number, found \"x\"")
+  ask_get("/items/x") >> assert_eq("400 problem: 'id' must be a whole number, found \"x\"")
   ask_get("/files/a/b.txt") >> assert_eq("200 \"file a/b.txt\"")
 }
 
 test "an Err is answered with its Problem's status" {
-  ask_get("/items/9") >> assert_eq("404 \"Missing\"")
-  ask_post("/items", "\{\"name\": \"lamp\"}") >> assert_eq("409 \"Taken\"")
+  ask_get("/items/9") >> assert_eq("404 problem: \"Missing\"")
+  ask_post("/items", "\{\"name\": \"lamp\"}") >> assert_eq("409 problem: \"Taken\"")
 }
 
 test "query parameters are required unless optional" {
   ask_get("/items?q=la") >> assert_eq("200 [\"lamp p1\"]")
   ask_get("/items?q=la&page=3") >> assert_eq("200 [\"lamp p3\"]")
   ask_get("/items?q=la&exact=true") >> assert_eq("200 []")
-  ask_get("/items") >> assert_eq("400 the query has no 'q'")
-  ask_get("/items?q=la&page=x") >> assert_eq("400 'page' must be a whole number, found \"x\"")
-  ask_get("/items?q=la&exact=yes") >> assert_eq("400 'exact' must be true or false, found \"yes\"")
+  ask_get("/items") >> assert_eq("400 problem: the query has no 'q'")
+  ask_get("/items?q=la&page=x") >> assert_eq("400 problem: 'page' must be a whole number, found \"x\"")
+  ask_get("/items?q=la&exact=yes") >> assert_eq("400 problem: 'exact' must be true or false, found \"yes\"")
 }
 
 test "a struct parameter is the body" {
   ask_post("/items", "\{\"name\": \"desk\"}") >> assert_eq("200 \{\"id\":2,\"name\":\"desk\"}")
-  ask_post("/items", "\{}") >> assert_eq("400 the body isn't what was wanted: name is missing")
+  ask_post("/items", "\{}") >> assert_eq("400 problem: the body isn't what was wanted: name is missing")
 }
 
 test "services are given by type" {
@@ -128,13 +140,30 @@ fn ask_as(token: string?, target: string): string {
     >> sluss.handler -> app
   http.request(http.Get, target) -> plain
   if token -> given { plain with(headers: ["authorization": given]) } else { plain } -> request
-  request >> app -> response
-  response.body >> std.binary.to_text ?? "" -> body
-  "{response.status} {body}"
+  request >> app >> shown
 }
 
 test "a FromRequest type is made from the request, its Err answered instead" {
   ask_as("Bearer ada", "/me/7") >> assert_eq("200 \"Ada asks for 7\"")
-  ask_as(none, "/me/7") >> assert_eq("401 sign in")
-  ask_as("Bearer bob", "/me/7") >> assert_eq("403 who are you?")
+  ask_as(none, "/me/7") >> assert_eq("401 problem: sign in")
+  ask_as("Bearer bob", "/me/7") >> assert_eq("403 problem: who are you?")
+}
+
+fn crash(): int { [1] >> get(5) >> expect("no fifth item") }
+
+test "errors are answered as problems (RFC 9457)" {
+  ask_get("/items/9") -> _
+  make_app() -> app
+  http.request(http.Get, "/items/9") >> app -> missing
+  missing.headers >> get_or("content-type", "") >> assert_eq("application/problem+json")
+  missing.body >> std.binary.to_text ?? "" >> assert_eq("\{\"error\":\"Missing\",\"status\":404,\"title\":\"Not Found\",\"type\":\"about:blank\"}")
+  ask_get("/nowhere") >> assert_eq("404 problem: not found")
+  http.request(http.Patch, "/items/1") >> app -> wrong_method
+  wrong_method.status >> assert_eq(405)
+  wrong_method.headers >> get_or("allow", "") >> assert_eq("DELETE, GET")
+  wrong_method.headers >> get_or("content-type", "") >> assert_eq("application/problem+json")
+  sluss.app(Services(store: Store(), clock: Clock())) >> sluss.get("/crash", crash) >> sluss.handler -> crashing
+  http.request(http.Get, "/crash") >> crashing >> shown >> assert_eq("500 problem: ")
+  sluss.problem(401, "sign in").body >> std.binary.to_text ?? ""
+    >> assert_eq("\{\"detail\":\"sign in\",\"status\":401,\"title\":\"Unauthorized\",\"type\":\"about:blank\"}")
 }

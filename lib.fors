@@ -35,8 +35,10 @@
 
 use std.http
 use std.http.{Handler, Request, Response}
+use std.io.console
 use std.json
 use std.json.{Json}
+use std.panics
 use std.reflect
 use std.strings
 
@@ -126,6 +128,8 @@ pub struct ResponseInfo {
   status: string
   description: string
   type_name: string? = none
+  # an error, answered as a problem holding it
+  problem: bool = false
 }
 
 # An API whose handlers can ask for any of the services' fields by type.
@@ -226,10 +230,11 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
           status: "{reflect.make(c, fn(_v) { none }) >> status}",
           description: key.name ?? std.json.styled(c.name, names.cases),
           type_name: reflect.name(failure),
+          problem: true,
         )
       }
     } else {
-      [ResponseInfo(status: "default", description: "an error", type_name: reflect.name(failure))]
+      [ResponseInfo(status: "default", description: "an error", type_name: reflect.name(failure), problem: true)]
     } -> failures
     [ResponseInfo(status: "200", description: "done", type_name: reflect.name(parts >> std.lists.first))] ++ failures
   } else {
@@ -341,7 +346,8 @@ pub fn openapi[S](app: App[S], title: string, version: string): Json {
     ("info", std.json.object_of([("title", Text(title)), ("version", Text(version))])),
     ("paths", paths >> std.maps.entries >> for (path, methods) { (path, Object(methods)) } >> std.json.object_of),
     ("components", std.json.object_of([
-      ("schemas", types >> std.maps.values >> for t { (t.name, t >> type_schema(described)) } >> std.json.object_of),
+      ("schemas", types >> std.maps.values >> for t { (t.name, t >> type_schema(described)) } >> push(("Problem", problem_schema()))
+        >> std.json.object_of),
     ])),
   ] >> std.json.object_of
 }
@@ -385,14 +391,21 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
     all >> std.lists.first ?? ResponseInfo(status: status, description: "") -> first
     [("description", Text(all >> for r { r.description } >> strings.join(", ")))] ++
       (if first.type_name -> type_name {
-        [("content", json_content(type_name >> schema_of(described)))]
+        if first.problem {
+          [("content", problem_content(type_name >> schema_of(described)))]
+        } else {
+          [("content", json_content(type_name >> schema_of(described)))]
+        }
       } else {
         []
       }) -> entries
     (status, entries >> std.json.object_of)
   } -> answers
   if parameters >> length > 0 || body != none {
-    answers >> push(("400", std.json.object_of([("description", Text("the request can't be read"))])))
+    answers >> push(("400", std.json.object_of([
+      ("description", Text("the request can't be read")),
+      ("content", problem_content(none)),
+    ])))
   } else {
     answers
   } -> all_answers
@@ -407,6 +420,35 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
     []
   }) -> fields
   fields >> std.json.object_of
+}
+
+# A problem+json answer: the Problem schema, with the error's under
+# `error` when there is one.
+fn problem_content(error: Json?): Json {
+  std.json.object_of([("$ref", Text("#/components/schemas/Problem"))]) -> base
+  if error -> e {
+    std.json.object_of([("allOf", Array([base, std.json.object_of([
+      ("properties", std.json.object_of([("error", e)])),
+    ])]))])
+  } else {
+    base
+  } -> schema
+  std.json.object_of([(ProblemType, std.json.object_of([("schema", schema)]))])
+}
+
+# RFC 9457's problem, as every error is answered.
+fn problem_schema(): Json {
+  std.json.object_of([
+    ("type", Text("object")),
+    ("properties", std.json.object_of([
+      ("type", std.json.object_of([("type", Text("string"))])),
+      ("title", std.json.object_of([("type", Text("string"))])),
+      ("status", std.json.object_of([("type", Text("integer"))])),
+      ("detail", std.json.object_of([("type", Text("string"))])),
+      ("error", std.json.object_of([])),
+    ])),
+    ("required", Array([Text("type"), Text("title"), Text("status")])),
+  ])
 }
 
 fn json_content(schema: Json): Json {
@@ -534,7 +576,7 @@ pub fn handler[S](app: App[S]): Handler {
   app.documents >> std.lists.fold(app.router, fn(router, wanted) {
     app >> openapi(wanted.title, wanted.version) -> document
     router >> http.route("GET {wanted.path}", fn(_request) { document >> http.json })
-  }) >> http.handler -> inner
+  }) >> http.handler >> as_problems -> inner
   app.wrappers >> std.lists.reverse -> outermost_last
   inner -> mut wrapped
   outermost_last >> for middleware { wrapped >> middleware => wrapped }
@@ -654,8 +696,78 @@ fn answer[S, F](services: S, request: Request, comptime pattern: string, comptim
 }
 
 # A handler's error as its response: its status, the error as JSON.
-fn problem_response[E: Problem + std.json.Jsonable](problem: E): Response {
-  problem >> http.json >> http.with_status(problem >> status)
+fn problem_response[E: Problem + std.json.Jsonable](error: E): Response {
+  problem(error >> status, none) -> answer
+  answer with(body: problem_body(error >> status, none, error >> std.json.to_json))
+}
+
+# An error answer in RFC 9457's problem+json: `{"type": "about:blank",
+# "title": "Unauthorized", "status": 401, "detail": "sign in"}`, as sluss
+# answers every error. For a FromRequest's Err, or a handler's own:
+# `Err(sluss.problem(401, "sign in"))`.
+pub fn problem(status: int, detail: string?): Response {
+  Response(status: status, headers: ["content-type": ProblemType], body: problem_body(status, detail, none))
+}
+
+"application/problem+json" -> ProblemType
+
+fn problem_body(status: int, detail: string?, error: Json?): bytes {
+  [("type", Text("about:blank")), ("title", Text(status >> title)), ("status", Int(status))] -> base
+  if detail -> d { [("detail", Text(d))] } else { [] } -> detailed
+  if error -> e { [("error", e)] } else { [] } -> with_error
+  base ++ detailed ++ with_error >> std.json.object_of >> std.json.stringify >> bytes
+}
+
+# An error answered as plain text (a 400 sluss writes, a FromRequest's
+# `http.text(…)`, the router's 404 and 405) as a problem, its text the
+# detail and its other headers kept; anything else as it is.
+fn as_problem(response: Response): Response {
+  response.headers >> get_or("content-type", "") -> kind
+  if response.status < 400 || !(kind >> strings.starts_with("text/plain")) {
+    return response
+  }
+
+  response.body >> std.binary.to_text ?? "" -> text
+  problem(response.status, if text == "" { none } else { text }) -> answer
+  answer with(headers: response.headers >> set("content-type", ProblemType))
+}
+
+# The handler, its errors answered as problems, and a crash inside it as a
+# 500 whose details go to stderr only.
+fn as_problems(inner: Handler): Handler {
+  fn(request) {
+    fn() { request >> inner } >> panics.recover >> match {
+      Ok(response) { response >> as_problem }
+      Err(crash) {
+        "{crash.file}:{crash.line}:{crash.column}: error: {crash.message}" >> console.eprint
+        problem(500, none)
+      }
+    }
+  }
+}
+
+# A status's reason phrase, a problem's title.
+fn title(status: int): string {
+  status >> match {
+    400 { "Bad Request" }
+    401 { "Unauthorized" }
+    403 { "Forbidden" }
+    404 { "Not Found" }
+    405 { "Method Not Allowed" }
+    406 { "Not Acceptable" }
+    409 { "Conflict" }
+    410 { "Gone" }
+    413 { "Content Too Large" }
+    415 { "Unsupported Media Type" }
+    422 { "Unprocessable Content" }
+    429 { "Too Many Requests" }
+    500 { "Internal Server Error" }
+    501 { "Not Implemented" }
+    502 { "Bad Gateway" }
+    503 { "Service Unavailable" }
+    504 { "Gateway Timeout" }
+    _ { if status < 500 { "Client Error" } else { "Server Error" } }
+  }
 }
 
 fn query_text(request: Request, name: string): string? {

@@ -74,11 +74,11 @@ the answer, without the handler running:
 ```fors
 impl sluss.FromRequest for User {
   fn from_request(request: http.Request): Result[User, http.Response] {
-    request >> http.header("authorization") ?? return Err("sign in" >> http.text >> http.with_status(401)) -> token
+    request >> http.header("authorization") ?? return Err(sluss.problem(401, "sign in")) -> token
     db.db >> sqlite.query_one("select id, name from users where token = ?", token) -> found: Result[User?, sqlite.SqlError]
     found >> match {
-      Ok(user) { if user -> u { Ok(u) } else { Err("who are you?" >> http.text >> http.with_status(403)) } }
-      Err(_) { Err("the database failed" >> http.text >> http.with_status(500)) }
+      Ok(user) { if user -> u { Ok(u) } else { Err(sluss.problem(403, "who are you?")) } }
+      Err(_) { Err(sluss.problem(500, "the database failed")) }
     }
   }
 }
@@ -94,8 +94,24 @@ Such a parameter is neither a query parameter nor the body in the OpenAPI docume
 | --- | --- |
 | `http.Response` | as it is |
 | `none` | 204 |
-| `Result[T, E]` | `Ok` as below; `Err` with `E`'s `sluss.Problem` status, the error as JSON |
+| `Result[T, E]` | `Ok` as below; `Err` as a problem with `E`'s `sluss.Problem` status, the error under `error` |
 | anything else Jsonable | 200 with JSON |
+
+## Errors
+
+Every error is answered in RFC 9457's problem+json (`application/problem+json`):
+
+```json
+{"type": "about:blank", "title": "Bad Request", "status": 400, "detail": "'id' must be a whole number, found \"x\""}
+```
+
+sluss's own errors (a wildcard or query parameter that doesn't fit, a body that can't be read)
+have the reason as `detail`; a handler's `Err` has its error as JSON under `error`
+(`{"title": "Not Found", "status": 404, "error": "not_found", …}`); and an error response
+written as plain text (`"sign in" >> http.text >> http.with_status(401)`, the router's 404
+and 405) becomes a problem with its text as `detail`. `sluss.problem(401, "sign in")` makes
+one directly. A crash inside a handler is a bare 500, its details written to stderr only.
+The OpenAPI document describes error responses with a `Problem` schema.
 
 ## Serving
 
