@@ -91,7 +91,9 @@ components, written as `json.Jsonable` writes them (`@json.Key` and `@json.Names
 included).
 
 Types inside others (a field's type, a list's items, a case's values) are components too,
-all the way down. What it doesn't describe yet: an enum whose cases hold values is an object
+all the way down. `std.time`'s types are described as the JSON they write: a `Timestamp` as a
+`date-time` string, a `Date` as a `date`, a `Time` and a `DateTime` as strings, a `Duration`
+as an integer of nanoseconds. What it doesn't describe yet: an enum whose cases hold values is an object
 with only its `type`, and an `Err` lists every case of its enum, not only those the handler
 can return.
 

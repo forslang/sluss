@@ -4,9 +4,13 @@ use pkg.sluss
 use std.http.{Request, Response}
 use std.json
 use std.json.{Json}
+use std.time.{dates, durations, timestamps}
 
 struct Owner: json.Jsonable { name: string }
-struct Item: json.Jsonable { id: int, name: string, tags: [string] = [], note: string? = none, owner: Owner? = none }
+struct Item: json.Jsonable {
+  id: int, name: string, tags: [string] = [], note: string? = none, owner: Owner? = none
+  created: timestamps.Timestamp? = none, due: dates.Date? = none, took: durations.Duration? = none
+}
 
 # a type holding itself
 struct Node: json.Jsonable { value: int, next: Node? = none }
@@ -122,4 +126,14 @@ test "types inside others are components too, a type holding itself included" {
   doc >> at(["components", "schemas", "Owner", "required"]) >> assert_eq("[\"name\"]")
   doc >> at(["components", "schemas", "Node", "properties", "next"])
     >> assert_eq("\{\"anyOf\":[\{\"$ref\":\"#/components/schemas/Node\"},\{\"type\":\"null\"}]}")
+}
+
+test "std.time's types are described as the JSON they write" {
+  document() -> doc
+  doc >> at(["components", "schemas", "Timestamp"])
+    >> assert_eq("\{\"example\":\"2026-11-12T14:30:00Z\",\"format\":\"date-time\",\"type\":\"string\"}")
+  doc >> at(["components", "schemas", "Date", "format"]) >> assert_eq("\"date\"")
+  doc >> at(["components", "schemas", "Duration", "type"]) >> assert_eq("\"integer\"")
+  doc >> at(["components", "schemas", "Item", "properties", "created"])
+    >> assert_eq("\{\"anyOf\":[\{\"$ref\":\"#/components/schemas/Timestamp\"},\{\"type\":\"null\"}]}")
 }

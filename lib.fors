@@ -74,6 +74,11 @@ pub struct TypeInfo {
   plain: bool = false
   fields: [FieldInfo] = []
   cases: [string] = []
+  # for a type JSON writes as one value (the time types): its JSON type,
+  # format and an example
+  scalar: string? = none
+  format: string? = none
+  example: string? = none
 }
 
 # A struct's field as JSON writes it: its key, its type, whether it must
@@ -227,6 +232,11 @@ fn types_of(comptime t: type, comptime seen: [string]): [TypeInfo] {
   seen ++ [name] -> inside
   if seen >> has(name) || name == "Request" || name == "Response" || name == "Json" {
     []
+  } else reflect.kind(t) == "struct" && (name == "Timestamp" || name == "Duration") && reflect.fields(t) >> length == 1 ||
+    reflect.kind(t) == "struct" && name == "Date" && reflect.fields(t) >> length == 3 ||
+    reflect.kind(t) == "struct" && name == "Time" && reflect.fields(t) >> length == 4 ||
+    reflect.kind(t) == "struct" && name == "DateTime" && reflect.fields(t) >> length == 2 {
+    [time_info(t)]
   } else reflect.kind(t) == "struct" {
     reflect.fields(t) >> for f { types_of(f.type, inside) } >> std.lists.flatten -> held
     [info_of(t)] ++ held
@@ -237,6 +247,23 @@ fn types_of(comptime t: type, comptime seen: [string]): [TypeInfo] {
     [info_of(t)] ++ held
   } else {
     reflect.arguments(t) >> for a { types_of(a, inside) } >> std.lists.flatten
+  }
+}
+
+# std.time's types, which JSON writes as text in ISO 8601 (a Duration as
+# its nanoseconds), not as their fields.
+fn time_info(comptime t: type): TypeInfo {
+  reflect.name(t) -> name
+  if name == "Timestamp" {
+    TypeInfo(name: name, kind: "scalar", scalar: "string", format: "date-time", example: "2026-11-12T14:30:00Z")
+  } else name == "Date" {
+    TypeInfo(name: name, kind: "scalar", scalar: "string", format: "date", example: "2026-11-12")
+  } else name == "Time" {
+    TypeInfo(name: name, kind: "scalar", scalar: "string", example: "14:30:00")
+  } else name == "DateTime" {
+    TypeInfo(name: name, kind: "scalar", scalar: "string", example: "2026-11-12T14:30:00")
+  } else {
+    TypeInfo(name: name, kind: "scalar", scalar: "integer", format: "int64", example: "1500000000")
   }
 }
 
@@ -365,7 +392,16 @@ fn json_content(schema: Json): Json {
 
 # A struct's or enum's schema.
 fn type_schema(info: TypeInfo, described: Set[string]): Json {
-  if info.kind == "struct" {
+  if info.kind == "scalar" {
+    [("type", Text(info.scalar ?? "string"))] -> base
+    if info.format -> format { [("format", Text(format))] } else { [] } -> formatted
+    if info.example -> example {
+      if info.scalar == "integer" { [("example", Int(example >> int))] } else { [("example", Text(example))] }
+    } else {
+      []
+    } -> shown
+    base ++ formatted ++ shown >> std.json.object_of
+  } else info.kind == "struct" {
     std.json.object_of([
       ("type", Text("object")),
       ("properties", info.fields >> for f { (f.name, f.type_name >> schema_of(described)) } >> std.json.object_of),
