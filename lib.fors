@@ -27,10 +27,14 @@
 # type: a `Response` as it is, `none` as 204, a `Result` whose `Ok` is
 # answered as below and whose `Err` is a `Problem` (its status, the error
 # as JSON), and anything else Jsonable as 200 with JSON.
+#
+# The routes describe themselves as an OpenAPI document: `sluss.openapi`
+# gives it, `sluss.with_openapi` serves it.
 
 use std.http
 use std.http.{Handler, Request, Response}
 use std.json
+use std.json.{Json}
 use std.reflect
 use std.strings
 
@@ -50,6 +54,51 @@ pub struct App[S] {
   services: S
   router: http.Router = http.Router()
   wrappers: [fn(Handler): Handler] = []
+  operations: [Operation] = []
+}
+
+# A route as OpenAPI describes it, worked out when the route is added.
+pub struct Operation {
+  method: string
+  path: string
+  id: string
+  params: [ParamInfo]
+  responses: [ResponseInfo]
+  types: [TypeInfo]
+}
+
+# A struct or enum a route reads or gives, as reflection saw it.
+pub struct TypeInfo {
+  name: string
+  kind: string
+  plain: bool = false
+  fields: [FieldInfo] = []
+  cases: [string] = []
+}
+
+# A struct's field as JSON writes it: its key, its type, whether it must
+# be there.
+pub struct FieldInfo {
+  name: string
+  type_name: string
+  required: bool
+}
+
+# A parameter of a route: where it comes from ("path" or "query") and its
+# type.
+pub struct ParamInfo {
+  name: string
+  place: string
+  type_name: string
+  required: bool
+}
+
+# A response a route can give: its status ("200", or "default"), what it
+# means, and its body's type when it has one.
+pub struct ResponseInfo {
+  status: string
+  description: string
+  type_name: string? = none
 }
 
 # An API whose handlers can ask for any of the services' fields by type.
@@ -86,9 +135,408 @@ pub fn delete[S, F](app: App[S], comptime pattern: string, comptime handler: F):
 pub fn on[S, F](app: App[S], comptime method: string, comptime pattern: string, comptime handler: F): App[S] {
   check_route(pattern, handler)
   app.services -> services
-  app with(router: app.router >> http.route("{method} {pattern}", fn(request) {
-    answer(services, request, pattern, handler) >> http.either
-  }))
+  describe(app.services, method, pattern, handler) -> operation
+  app with(
+    router: app.router >> http.route("{method} {pattern}", fn(request) {
+      answer(services, request, pattern, handler) >> http.either
+    }),
+    operations: app.operations >> push(operation),
+  )
+}
+
+# A route described for OpenAPI: its parameters, body, responses and the
+# structs and enums they use, read from the handler while compiling.
+fn describe[S, F](_services: S, comptime method: string, comptime pattern: string, comptime handler: F): Operation {
+  reflect.parameters(handler) >> for p {
+    reflect.name(p.type) -> type_name
+    if reflect.kind(S) == "struct" {
+      reflect.fields(S) >> for f { if reflect.name(f.type) == type_name { f } }
+    } else {
+      []
+    } -> services_of
+    if type_name == "Request" || services_of >> length > 0 {
+      none
+    } else "{pattern}/" >> strings.contains(":{p.name}/") || "{pattern}/" >> strings.contains("*{p.name}/") {
+      ParamInfo(name: p.name, place: "path", type_name: type_name, required: true)
+    } else reflect.kind(p.type) == "struct" {
+      ParamInfo(name: p.name, place: "body", type_name: type_name, required: true)
+    } else {
+      ParamInfo(name: p.name, place: "query", type_name: type_name, required: !reflect.is_optional(p.type))
+    }
+  } -> params
+
+  # the structs and enums the route reads or gives, one level into a
+  # Result's or list's type arguments
+  reflect.parameters(handler) >> for p {
+    reflect.name(p.type) -> type_name
+    if reflect.kind(S) == "struct" {
+      reflect.fields(S) >> for f { if reflect.name(f.type) == type_name { f } }
+    } else {
+      []
+    } -> services_of
+    if reflect.kind(p.type) == "struct" && type_name != "Request" && services_of >> length == 0 {
+      if reflect.kind(p.type) == "struct" || reflect.kind(p.type) == "enum" {
+        reflect.attribute(p.type, std.json.Names) ?? std.json.Names() -> names
+        TypeInfo(
+          name: reflect.name(p.type),
+          kind: reflect.kind(p.type),
+          plain: reflect.kind(p.type) == "enum" && reflect.is_plain(p.type),
+          fields: if reflect.kind(p.type) == "struct" {
+            reflect.fields(p.type) >> for f {
+              reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
+              if !key.skip {
+                FieldInfo(
+                  name: key.name ?? std.json.styled(f.name, names.fields),
+                  type_name: reflect.name(f.type),
+                  required: !reflect.has_default(f) && !reflect.is_optional(f.type),
+                )
+              }
+            }
+          } else {
+            []
+          },
+          cases: if reflect.kind(p.type) == "enum" {
+            reflect.cases(p.type) >> for c {
+              reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+              key.name ?? std.json.styled(c.name, names.cases)
+            }
+          } else {
+            []
+          },
+        )
+      }
+    }
+  } -> body_types
+  [reflect.returns(handler)] >> for t {
+    if reflect.name(t) != "Result" && (reflect.kind(t) == "struct" || reflect.kind(t) == "enum") {
+        reflect.attribute(t, std.json.Names) ?? std.json.Names() -> names
+        TypeInfo(
+          name: reflect.name(t),
+          kind: reflect.kind(t),
+          plain: reflect.kind(t) == "enum" && reflect.is_plain(t),
+          fields: if reflect.kind(t) == "struct" {
+            reflect.fields(t) >> for f {
+              reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
+              if !key.skip {
+                FieldInfo(
+                  name: key.name ?? std.json.styled(f.name, names.fields),
+                  type_name: reflect.name(f.type),
+                  required: !reflect.has_default(f) && !reflect.is_optional(f.type),
+                )
+              }
+            }
+          } else {
+            []
+          },
+          cases: if reflect.kind(t) == "enum" {
+            reflect.cases(t) >> for c {
+              reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+              key.name ?? std.json.styled(c.name, names.cases)
+            }
+          } else {
+            []
+          },
+        )
+      }
+  } -> result_types
+  reflect.arguments(reflect.returns(handler)) >> for t {
+    if reflect.kind(t) == "struct" || reflect.kind(t) == "enum" {
+        reflect.attribute(t, std.json.Names) ?? std.json.Names() -> names
+        TypeInfo(
+          name: reflect.name(t),
+          kind: reflect.kind(t),
+          plain: reflect.kind(t) == "enum" && reflect.is_plain(t),
+          fields: if reflect.kind(t) == "struct" {
+            reflect.fields(t) >> for f {
+              reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
+              if !key.skip {
+                FieldInfo(
+                  name: key.name ?? std.json.styled(f.name, names.fields),
+                  type_name: reflect.name(f.type),
+                  required: !reflect.has_default(f) && !reflect.is_optional(f.type),
+                )
+              }
+            }
+          } else {
+            []
+          },
+          cases: if reflect.kind(t) == "enum" {
+            reflect.cases(t) >> for c {
+              reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+              key.name ?? std.json.styled(c.name, names.cases)
+            }
+          } else {
+            []
+          },
+        )
+      }
+  } -> argument_types
+  reflect.arguments(reflect.returns(handler)) >> for a {
+    reflect.arguments(a) >> for t {
+      if reflect.kind(t) == "struct" || reflect.kind(t) == "enum" {
+        reflect.attribute(t, std.json.Names) ?? std.json.Names() -> names
+        TypeInfo(
+          name: reflect.name(t),
+          kind: reflect.kind(t),
+          plain: reflect.kind(t) == "enum" && reflect.is_plain(t),
+          fields: if reflect.kind(t) == "struct" {
+            reflect.fields(t) >> for f {
+              reflect.attribute(f, std.json.Key) ?? std.json.Key() -> key
+              if !key.skip {
+                FieldInfo(
+                  name: key.name ?? std.json.styled(f.name, names.fields),
+                  type_name: reflect.name(f.type),
+                  required: !reflect.has_default(f) && !reflect.is_optional(f.type),
+                )
+              }
+            }
+          } else {
+            []
+          },
+          cases: if reflect.kind(t) == "enum" {
+            reflect.cases(t) >> for c {
+              reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+              key.name ?? std.json.styled(c.name, names.cases)
+            }
+          } else {
+            []
+          },
+        )
+      }
+    }
+  } -> inner_types
+
+  reflect.returns(handler) -> returned
+  reflect.name(returned) -> returned_name
+  if returned_name == "Response" {
+    [ResponseInfo(status: "default", description: "the handler's response")]
+  } else returned_name == "none" {
+    [ResponseInfo(status: "204", description: "done")]
+  } else returned_name == "Result" {
+    reflect.arguments(returned) -> parts
+    parts >> last -> failure
+    if reflect.kind(failure) == "enum" && reflect.is_plain(failure) && reflect.implements(failure, Problem) {
+      reflect.attribute(failure, std.json.Names) ?? std.json.Names() -> names
+      reflect.cases(failure) >> for c {
+        reflect.attribute(c, std.json.Key) ?? std.json.Key() -> key
+        ResponseInfo(
+          status: "{reflect.make(c, fn(_v) { none }) >> status}",
+          description: key.name ?? std.json.styled(c.name, names.cases),
+          type_name: reflect.name(failure),
+        )
+      }
+    } else {
+      [ResponseInfo(status: "default", description: "an error", type_name: reflect.name(failure))]
+    } -> failures
+    [ResponseInfo(status: "200", description: "done", type_name: reflect.name(parts >> std.lists.first))] ++ failures
+  } else {
+    [ResponseInfo(status: "200", description: "done", type_name: returned_name)]
+  } -> responses
+
+  # (a loop unrolled while compiling keeps a round's none, so they are
+  # dropped here)
+  Operation(
+    method: method,
+    path: pattern >> openapi_path,
+    id: reflect.name(handler),
+    params: params >> for p { p ?? continue },
+    responses: responses,
+    types: (body_types >> for t { t ?? continue }) ++ (result_types >> for t { t ?? continue })
+      ++ (argument_types >> for t { t ?? continue }) ++ (inner_types >> std.lists.flatten >> for t { t ?? continue }),
+  )
+}
+
+# The API described as an OpenAPI 3.1 document: its routes, their
+# parameters, bodies and responses, and the structs and enums they use as
+# schemas. A struct only reached through another's field is described as
+# an object without its fields.
+pub fn openapi[S](app: App[S], title: string, version: string): Json {
+  app.operations >> for o { o.types } >> std.lists.flatten -> all_types
+  all_types >> for t { (t.name, t) } >> std.maps.from_entries -> types
+  types >> std.maps.keys >> std.sets.from_list -> described
+
+  [:] -> mut paths: [string: [string: Json]]
+  app.operations >> for o {
+    paths >> get_or(o.path, [:]) >> set(o.method >> strings.lower, o >> operation_json(described)) -> methods
+    paths >> set(o.path, methods) => paths
+  }
+
+  [
+    ("openapi", Text("3.1.0")),
+    ("info", std.json.object_of([("title", Text(title)), ("version", Text(version))])),
+    ("paths", paths >> std.maps.entries >> for (path, methods) { (path, Object(methods)) } >> std.json.object_of),
+    ("components", std.json.object_of([
+      ("schemas", types >> std.maps.values >> for t { (t.name, t >> type_schema(described)) } >> std.json.object_of),
+    ])),
+  ] >> std.json.object_of
+}
+
+# The API with its OpenAPI document served at the path (`"/openapi.json"`),
+# describing the routes added before it.
+pub fn with_openapi[S](app: App[S], path: string, title: string, version: string): App[S] {
+  app >> openapi(title, version) -> document
+  app with(router: app.router >> http.route("GET {path}", fn(_request) { document >> http.json }))
+}
+
+# `/users/:id` as OpenAPI writes it, `/users/{id}`.
+fn openapi_path(pattern: string): string {
+  pattern >> strings.split("/") >> for segment {
+    if segment >> strings.starts_with(":") || segment >> strings.starts_with("*") {
+      "\{{segment >> slice(1..(segment >> length))}}"
+    } else {
+      segment
+    }
+  } >> strings.join("/")
+}
+
+fn operation_json(operation: Operation, described: Set[string]): Json {
+  operation.id -> id
+  operation.params -> params
+  operation.responses -> responses
+  params >> std.lists.filter(fn(p) { p.place != "body" }) >> for p {
+    std.json.object_of([
+      ("name", Text(p.name)),
+      ("in", Text(p.place)),
+      ("required", Bool(p.required)),
+      ("schema", p.type_name >> schema_of(described)),
+    ])
+  } -> parameters
+  params >> std.lists.find(fn(p) { p.place == "body" }) -> body
+
+  # each status once, its cases' names together
+  [:] -> mut by_status: [string: [ResponseInfo]]
+  responses >> for r { by_status >> set(r.status, (by_status >> get_or(r.status, [])) >> push(r)) => by_status }
+  by_status >> std.maps.entries >> for (status, all) {
+    all >> std.lists.first ?? ResponseInfo(status: status, description: "") -> first
+    [("description", Text(all >> for r { r.description } >> strings.join(", ")))] ++
+      (if first.type_name -> type_name {
+        [("content", json_content(type_name >> schema_of(described)))]
+      } else {
+        []
+      }) -> entries
+    (status, entries >> std.json.object_of)
+  } -> answers
+  if parameters >> length > 0 || body != none {
+    answers >> push(("400", std.json.object_of([("description", Text("the request can't be read"))])))
+  } else {
+    answers
+  } -> all_answers
+
+  [
+    ("operationId", Text(id)),
+    ("parameters", Array(parameters)),
+    ("responses", all_answers >> std.json.object_of),
+  ] ++ (if body -> b {
+    [("requestBody", std.json.object_of([("required", Bool(true)), ("content", json_content(b.type_name >> schema_of(described)))]))]
+  } else {
+    []
+  }) -> fields
+  fields >> std.json.object_of
+}
+
+fn json_content(schema: Json): Json {
+  std.json.object_of([("application/json", std.json.object_of([("schema", schema)]))])
+}
+
+# A struct's or enum's schema.
+fn type_schema(info: TypeInfo, described: Set[string]): Json {
+  if info.kind == "struct" {
+    std.json.object_of([
+      ("type", Text("object")),
+      ("properties", info.fields >> for f { (f.name, f.type_name >> schema_of(described)) } >> std.json.object_of),
+      ("required", Array(info.fields >> std.lists.filter(fn(f) { f.required }) >> for f { Text(f.name) })),
+    ])
+  } else info.plain {
+    std.json.object_of([("type", Text("string")), ("enum", Array(info.cases >> for c { Text(c) }))])
+  } else {
+    std.json.object_of([
+      ("type", Text("object")),
+      ("properties", std.json.object_of([
+        ("type", std.json.object_of([("type", Text("string")), ("enum", Array(info.cases >> for c { Text(c) }))])),
+      ])),
+      ("required", Array([Text("type")])),
+    ])
+  }
+}
+
+# A type's schema from its name as Fors writes it (`int?`, `[User]`,
+# `[string: float]`, `(int, string)`): a struct or enum described is a
+# reference to its schema, any other an object with its name as title.
+fn schema_of(name: string, described: Set[string]): Json {
+  if name >> strings.ends_with("?") {
+    std.json.object_of([("anyOf", Array([name >> slice(0..(name >> length) - 1) >> schema_of(described),
+      std.json.object_of([("type", Text("null"))])]))])
+  } else name >> strings.starts_with("Set[") {
+    std.json.object_of([("type", Text("array")), ("uniqueItems", Bool(true)),
+      ("items", name >> slice(4..(name >> length) - 1) >> schema_of(described))])
+  } else name >> strings.starts_with("[") {
+    name >> slice(1..(name >> length) - 1) -> inner
+    if inner >> split_top(": ") -> (_key, value) {
+      std.json.object_of([("type", Text("object")), ("additionalProperties", value >> schema_of(described))])
+    } else {
+      std.json.object_of([("type", Text("array")), ("items", inner >> schema_of(described))])
+    }
+  } else name >> strings.starts_with("(") {
+    name >> slice(1..(name >> length) - 1) >> split_all(", ") -> items
+    std.json.object_of([("type", Text("array")), ("prefixItems", Array(items >> for i { i >> schema_of(described) })),
+      ("minItems", Int(items >> length)), ("maxItems", Int(items >> length))])
+  } else name == "int" {
+    std.json.object_of([("type", Text("integer")), ("format", Text("int64"))])
+  } else name == "float" {
+    std.json.object_of([("type", Text("number"))])
+  } else name == "string" {
+    std.json.object_of([("type", Text("string"))])
+  } else name == "bool" {
+    std.json.object_of([("type", Text("boolean"))])
+  } else name == "none" {
+    std.json.object_of([("type", Text("null"))])
+  } else name == "Json" {
+    std.json.object_of([])
+  } else {
+    name >> strings.split_once("[") -> generic
+    if generic -> (base, _) { base } else { name } -> base
+    if described >> has(base) {
+      std.json.object_of([("$ref", Text("#/components/schemas/{base}"))])
+    } else {
+      std.json.object_of([("type", Text("object")), ("title", Text(base))])
+    }
+  }
+}
+
+# The text split at the separator where it stands outside brackets, once,
+# or none.
+fn split_top(text: string, separator: string): (string, string)? {
+  text >> split_all(separator) -> parts
+  if parts >> length < 2 {
+    none
+  } else {
+    (parts >> std.lists.first ?? "", parts >> std.lists.drop(1) >> strings.join(separator))
+  }
+}
+
+# The text split at each separator outside brackets.
+fn split_all(text: string, separator: string): [string] {
+  text >> strings.chars -> cs
+  separator >> length -> width
+  0 -> mut depth
+  0 -> mut start
+  [] -> mut parts: [string]
+  0 -> mut i
+  while i < cs >> length {
+    cs >> get_or(i, "") -> c
+    if c == "[" || c == "(" {
+      depth + 1 => depth
+    } else c == "]" || c == ")" {
+      depth - 1 => depth
+    } else depth == 0 && text >> slice(i..i + width) == separator {
+      parts >> push(text >> slice(start..i)) => parts
+      i + width => start
+      i + width - 1 => i
+    }
+    i + 1 => i
+  }
+
+  parts >> push(text >> slice(start..(cs >> length)))
 }
 
 # The API with middleware around it (`http.logged`, `http.cors([…])`), the

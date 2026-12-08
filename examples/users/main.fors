@@ -37,7 +37,8 @@ sluss.app(Services(db: Db()))
   >> sluss.get("/users", search)
   >> sluss.post("/users", create_user)
   >> sluss.get("/health", health)
-  >> sluss.handler -> app
+  -> api
+api >> sluss.handler -> app
 
 fn ask(app: http.Handler, request: http.Request) {
   request >> app -> response
@@ -54,3 +55,5 @@ ask(app, http.request(http.Post, "/users") with(body: "\{\"name\": \"Grace\"}" >
 ask(app, http.request(http.Post, "/users") with(body: "\{\"name\": \"Ada\"}" >> bytes))
 ask(app, http.request(http.Post, "/users") with(body: "\{}" >> bytes))
 ask(app, http.request(http.Get, "/health"))
+
+api >> sluss.openapi("Users", "1.0") >> json.pretty >> print

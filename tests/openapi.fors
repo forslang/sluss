@@ -1,0 +1,109 @@
+# The OpenAPI document an app describes itself with.
+
+use pkg.sluss
+use std.http.{Request, Response}
+use std.json
+use std.json.{Json}
+
+struct Item: json.Jsonable { id: int, name: string, tags: [string] = [], note: string? = none }
+struct NewItem: json.Jsonable { name: string }
+
+enum Failure: json.Jsonable { Missing, Taken }
+
+impl sluss.Problem for Failure {
+  fn status(f: Failure): int { f >> match { Missing { 404 } Taken { 409 } } }
+}
+
+struct Store { items: [int: Item] = [:] }
+struct Services { store: Store }
+
+fn item(id: int, store: Store): Result[Item, Failure] {
+  store.items >> get(id) ?? return Err(Missing) -> found
+  Ok(found)
+}
+
+fn search(q: string, page: int?, store: Store): [Item] { store.items >> std.maps.values }
+
+fn add(body: NewItem): Result[Item, Failure] { Ok(Item(id: 1, name: body.name)) }
+
+fn remove(id: int): none { }
+
+fn raw(request: Request): Response { "raw" >> std.http.text }
+
+fn document(): Json {
+  sluss.app(Services(store: Store()))
+    >> sluss.get("/items/:id", item)
+    >> sluss.get("/items", search)
+    >> sluss.post("/items", add)
+    >> sluss.delete("/items/:id", remove)
+    >> sluss.get("/raw", raw)
+    >> sluss.openapi("Items", "2.0")
+}
+
+# The JSON at a path of object keys, written compactly, or "-" when missing.
+fn at(doc: Json, keys: [string]): string {
+  doc -> mut here
+  keys >> for key {
+    here >> json.field(key) ?? return "-" => here
+  }
+  here >> json.stringify
+}
+
+test "the document names its version and title" {
+  document() -> doc
+  doc >> at(["openapi"]) >> assert_eq("\"3.1.0\"")
+  doc >> at(["info"]) >> assert_eq("\{\"title\":\"Items\",\"version\":\"2.0\"}")
+}
+
+test "a route's wildcards are path parameters, in OpenAPI's form" {
+  document() >> at(["paths", r"/items/{id}", "get", "parameters"])
+    >> assert_eq("[\{\"in\":\"path\",\"name\":\"id\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}}]")
+  document() >> at(["paths", r"/items/{id}", "get", "operationId"]) >> assert_eq("\"item\"")
+}
+
+test "query parameters are required unless optional, and services aren't parameters" {
+  document() >> at(["paths", "/items", "get", "parameters"])
+    >> assert_eq("[\{\"in\":\"query\",\"name\":\"q\",\"required\":true,\"schema\":\{\"type\":\"string\"}},"
+      ++ "\{\"in\":\"query\",\"name\":\"page\",\"required\":false,\"schema\":\{\"anyOf\":[\{\"format\":\"int64\",\"type\":\"integer\"},\{\"type\":\"null\"}]}}]")
+}
+
+test "a struct parameter is the body, by reference" {
+  document() >> at(["paths", "/items", "post", "requestBody", "content", "application/json", "schema"])
+    >> assert_eq("\{\"$ref\":\"#/components/schemas/NewItem\"}")
+}
+
+test "results are described by their types" {
+  document() -> doc
+  doc >> at(["paths", "/items", "get", "responses", "200", "content", "application/json", "schema"])
+    >> assert_eq("\{\"items\":\{\"$ref\":\"#/components/schemas/Item\"},\"type\":\"array\"}")
+  doc >> at(["paths", r"/items/{id}", "delete", "responses", "204", "description"]) >> assert_eq("\"done\"")
+  doc >> at(["paths", "/raw", "get", "responses", "default", "description"]) >> assert_eq("\"the handler's response\"")
+}
+
+test "an Err gets a response per Problem status" {
+  document() -> doc
+  doc >> at(["paths", r"/items/{id}", "get", "responses", "404", "description"]) >> assert_eq("\"Missing\"")
+  doc >> at(["paths", "/items", "post", "responses", "409", "content", "application/json", "schema"])
+    >> assert_eq("\{\"$ref\":\"#/components/schemas/Failure\"}")
+}
+
+test "the types used are components" {
+  document() -> doc
+  doc >> at(["components", "schemas", "Item", "required"]) >> assert_eq("[\"id\",\"name\"]")
+  doc >> at(["components", "schemas", "Item", "properties", "tags"])
+    >> assert_eq("\{\"items\":\{\"type\":\"string\"},\"type\":\"array\"}")
+  doc >> at(["components", "schemas", "Failure"]) >> assert_eq("\{\"enum\":[\"Missing\",\"Taken\"],\"type\":\"string\"}")
+  doc >> at(["components", "schemas", "Services"]) >> assert_eq("-")
+  doc >> at(["components", "schemas", "Result"]) >> assert_eq("-")
+}
+
+test "with_openapi serves the document" {
+  sluss.app(Services(store: Store()))
+    >> sluss.get("/items/:id", item)
+    >> sluss.with_openapi("/openapi.json", "Items", "2.0")
+    >> sluss.handler -> app
+  std.http.request(std.http.Get, "/openapi.json") >> app -> response
+  response.status >> assert_eq(200)
+  response.body >> std.binary.to_text ?? "" >> json.parse ?? json.Null -> served
+  served >> at(["info", "title"]) >> assert_eq("\"Items\"")
+}
