@@ -106,7 +106,7 @@ calls it with `http.request(…)` and no server; see `tests/`.
 In your `fors.project`:
 
 ```fors
-dependencies: ["sluss": Dependency(git: "https://github.com/Sebbev/sluss", version: "0.1.4")],
+dependencies: ["sluss": Dependency(git: "https://github.com/forslang/sluss", version: "0.1.4")],
 ```
 
 then `use pkg.sluss`.
