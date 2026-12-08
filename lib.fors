@@ -106,9 +106,17 @@ pub fn handler[S](app: App[S]): Handler {
   wrapped
 }
 
-# Serves the API on the port, on all of the machine's addresses.
+# Serves the API on the port, on this machine only (127.0.0.1); see
+# serve_on to be reachable from elsewhere.
 pub fn serve[S](app: App[S], port: int): Result[none, http.HttpError] {
-  http.Server(port: port, host: "0.0.0.0") >> http.serve(app >> handler)
+  app >> serve_on(http.Server(port: port))
+}
+
+# Serves the API as the server says: `http.Server(port: 8080, host:
+# "0.0.0.0")` listens on every address of the machine, as behind a proxy
+# or in a container.
+pub fn serve_on[S](app: App[S], server: http.Server): Result[none, http.HttpError] {
+  server >> http.serve(app >> handler)
 }
 
 # Every wildcard of the pattern is one of the handler's parameters, or

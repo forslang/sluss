@@ -69,6 +69,12 @@ error: the route /users/:idd has 'idd', but get_user has no parameter named so
 | `Result[T, E]` | `Ok` as below; `Err` with `E`'s `sluss.Problem` status, the error as JSON |
 | anything else Jsonable | 200 with JSON |
 
+## Serving
+
+`sluss.serve(app, 8080)` listens on this machine only (`127.0.0.1`). To be reachable from
+elsewhere, as behind a proxy or in a container, give the address:
+`app >> sluss.serve_on(http.Server(port: 8080, host: "0.0.0.0"))`.
+
 ## Middleware and tests
 
 `sluss.wrap` takes any `fn(http.Handler): http.Handler`, such as `http.logged` and
