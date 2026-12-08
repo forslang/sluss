@@ -180,3 +180,32 @@ test "a group's routes have its path, its wildcards and its tag" {
     >> assert_eq("[\{\"in\":\"path\",\"name\":\"owner\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}},"
       ++ "\{\"in\":\"path\",\"name\":\"id\",\"required\":true,\"schema\":\{\"format\":\"int64\",\"type\":\"integer\"}}]")
 }
+
+fn body_of(response: Response): string { response.body >> std.binary.to_text ?? "" }
+
+test "with_docs serves a page showing the document" {
+  sluss.app(Services(store: Store()))
+    >> sluss.with_docs("/docs")
+    >> sluss.get("/items/:id", item)
+    >> sluss.with_openapi("/spec.json", "Items <&>", "2.0")
+    >> sluss.handler -> app
+  std.http.request(std.http.Get, "/docs") >> app -> page
+  page.status >> assert_eq(200)
+  page.headers >> get("content-type") >> assert_eq("text/html; charset=utf-8")
+  page >> body_of -> html
+  html >> std.strings.contains("<title>Items &lt;&amp;&gt;</title>") >> assert
+  html >> std.strings.contains("url: \"/spec.json\"") >> assert
+  std.http.request(std.http.Get, "/spec.json") >> app -> spec
+  spec.status >> assert_eq(200)
+}
+
+test "with_docs without with_openapi serves a document beside the page" {
+  sluss.app(Services(store: Store())) >> sluss.get("/items/:id", item) >> sluss.with_docs("/docs")
+    >> sluss.handler -> app
+  std.http.request(std.http.Get, "/docs") >> app >> body_of >> std.strings.contains("url: \"/docs/openapi.json\"")
+    >> assert
+  std.http.request(std.http.Get, "/docs/openapi.json") >> app -> spec
+  spec.status >> assert_eq(200)
+  spec >> body_of >> json.parse ?? json.Null >> at(["paths", r"/items/{id}", "get", "operationId"])
+    >> assert_eq("\"item\"")
+}

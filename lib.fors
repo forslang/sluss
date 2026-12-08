@@ -34,7 +34,8 @@
 # with middleware of their own.
 #
 # The routes describe themselves as an OpenAPI document: `sluss.openapi`
-# gives it, `sluss.with_openapi` serves it.
+# gives it, `sluss.with_openapi` serves it, and `sluss.with_docs` serves a
+# page showing it.
 
 use std.http
 use std.http.{Handler, Request, Response}
@@ -79,6 +80,8 @@ pub struct App[S] {
   wrappers: [fn(Handler): Handler] = []
   operations: [Operation] = []
   documents: [OpenApi] = []
+  # where to serve a docs page for the OpenAPI document
+  docs: [string] = []
   # inside a group: its prefix, and the tag its routes get
   prefix: string = ""
   tag: string? = none
@@ -213,7 +216,7 @@ pub fn group[S](app: App[S], prefix: string, routes: fn(App[S]): App[S]): App[S]
     outermost_last >> for middleware { wrapped >> middleware => wrapped }
     router >> http.route(route.pattern, wrapped)
   }) -> merged
-  app with(router: merged, operations: app.operations ++ inner.operations, documents: app.documents ++ inner.documents)
+  app with(router: merged, operations: app.operations ++ inner.operations, documents: app.documents ++ inner.documents, docs: app.docs ++ inner.docs)
 }
 
 # The names of a pattern's wildcards (`/users/:id` gives `id`).
@@ -414,6 +417,40 @@ pub fn openapi[S](app: App[S], title: string, version: string): Json {
 # made once the app is served.
 pub fn with_openapi[S](app: App[S], path: string, title: string, version: string): App[S] {
   app with(documents: app.documents >> push(OpenApi(path: path, title: title, version: version)))
+}
+
+# The API with a page at the path (`"/docs"`) showing its OpenAPI document
+# with Scalar's API reference, loaded from jsDelivr: the document
+# `with_openapi` serves, or, without one, a document served at the page's
+# path followed by `/openapi.json`.
+pub fn with_docs[S](app: App[S], path: string): App[S] {
+  app with(docs: app.docs >> push(path))
+}
+
+# The docs page for the document at the address.
+fn docs_page(title: string, document: string): Response {
+  # a JSON string is a JavaScript string; `</` would end the script
+  Text(document) >> std.json.stringify >> strings.replace("</", "<\\/") -> url
+  """
+  <!doctype html>
+  <html>
+    <head>
+      <title>{title >> escape_html}</title>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+    </head>
+    <body>
+      <div id="app"></div>
+      <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+      <script>Scalar.createApiReference('#app', \{ url: {url}, showDeveloperTools: 'never' })</script>
+    </body>
+  </html>
+  """ >> http.html
+}
+
+fn escape_html(text: string): string {
+  text >> strings.replace("&", "&amp;") >> strings.replace("<", "&lt;") >> strings.replace(">", "&gt;")
+    >> strings.replace("\"", "&quot;")
 }
 
 # `/users/:id` as OpenAPI writes it, `/users/{id}`.
@@ -631,9 +668,23 @@ pub fn wrap[S](app: App[S], middleware: fn(Handler): Handler): App[S] {
 
 # The API as a handler, for http.serve or to call in tests.
 pub fn handler[S](app: App[S]): Handler {
-  app.documents >> std.lists.fold(app.router, fn(router, wanted) {
+  # docs without a document get one beside the first page
+  if app.documents == [] && app.docs != [] {
+    [OpenApi(path: (app.docs >> std.lists.first ?? "") ++ "/openapi.json", title: "API", version: "0.1.0")]
+  } else {
+    app.documents
+  } -> documents
+  documents >> std.lists.first -> shown
+  documents >> std.lists.fold(app.router, fn(router, wanted) {
     app >> openapi(wanted.title, wanted.version) -> document
     router >> http.route("GET {wanted.path}", fn(_request) { document >> http.json })
+  }) -> with_documents
+  app.docs >> std.lists.fold(with_documents, fn(router, page) {
+    if shown -> document {
+      router >> http.route("GET {page}", fn(_request) { docs_page(document.title, document.path) })
+    } else {
+      router
+    }
   }) >> http.handler >> as_problems -> inner
   app.wrappers >> std.lists.reverse -> outermost_last
   inner -> mut wrapped

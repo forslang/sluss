@@ -130,6 +130,11 @@ response per case at its status. The structs and enums a route takes or gives ar
 components, written as `json.Jsonable` writes them (`@json.Key` and `@json.Names`
 included).
 
+`app >> sluss.with_docs("/docs")` serves a page showing the document with
+[Scalar](https://scalar.com)'s API reference, where each route can be tried out. The page
+loads Scalar from jsDelivr, so the browser needs to reach it. It shows the document
+`with_openapi` serves, or, without one, a document served at `/docs/openapi.json`.
+
 Types inside others (a field's type, a list's items, a case's values) are components too,
 all the way down. `std.time`'s types are described as the JSON they write: a `Timestamp` as a
 `date-time` string, a `Date` as a `date`, a `Time` and a `DateTime` as strings, a `Duration`
