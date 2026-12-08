@@ -1,0 +1,86 @@
+# sluss
+
+Web APIs for [Fors](https://fors.sebastianvallin.se/docs/) from plain functions, in the
+style of ASP.NET's minimal APIs. A handler is a function with typed parameters and a
+typed result; sluss reads its signature while compiling and writes the glue around
+it, so handlers never touch a request.
+
+```fors
+use pkg.sluss
+use std.json
+
+struct User: json.Jsonable { id: int, name: string }
+struct NewUser: json.Jsonable { name: string }
+
+enum ApiError: json.Jsonable { NotFound, NameTaken }
+
+impl sluss.Problem for ApiError {
+  fn status(e: ApiError): int { e >> match { NotFound { 404 } NameTaken { 409 } } }
+}
+
+struct Db { users: [int: User] = [:] }
+struct Services { db: Db }
+
+fn get_user(id: int, db: Db): Result[User, ApiError] {
+  db.users >> get(id) ?? return Err(NotFound) -> user
+  Ok(user)
+}
+
+fn search(q: string, page: int?, db: Db): [User] { … }
+
+fn create_user(body: NewUser, db: Db): Result[User, ApiError] { … }
+
+sluss.app(Services(db: Db()))
+  >> sluss.get("/users/:id", get_user)
+  >> sluss.get("/users", search)
+  >> sluss.post("/users", create_user)
+  >> sluss.wrap(http.logged)
+  >> sluss.serve(8080)
+```
+
+## Parameters
+
+Each parameter is, in this order:
+
+| Parameter | From |
+| --- | --- |
+| `request: http.Request` | the request itself |
+| named like a wildcard (`id` for `:id`, `path` for `*path`) | the route, an `int` or a `string` (400 when it isn't one) |
+| a type that is a field's type of the app's services (`db: Db`) | the services, given to `sluss.app` |
+| an `int`, `string`, `float` or `bool` | the query; required, or none when absent if optional (`page: int?`) |
+| a struct | the body, read as JSON (400 when it doesn't fit) |
+
+A route wildcard the handler has no parameter for is a compile error at the route:
+
+```
+error: the route /users/:idd has 'idd', but get_user has no parameter named so
+   ┌─ main.fors:35:6
+   │
+35 │   >> sluss.get("/users/:idd", get_user)
+   │      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+## Results
+
+| Result | Response |
+| --- | --- |
+| `http.Response` | as it is |
+| `none` | 204 |
+| `Result[T, E]` | `Ok` as below; `Err` with `E`'s `sluss.Problem` status, the error as JSON |
+| anything else Jsonable | 200 with JSON |
+
+## Middleware and tests
+
+`sluss.wrap` takes any `fn(http.Handler): http.Handler`, such as `http.logged` and
+`http.cors([…])`. `app >> sluss.handler` gives the API as an `http.Handler`, so a test
+calls it with `http.request(…)` and no server; see `tests/`.
+
+## Using it
+
+In your `fors.project`:
+
+```fors
+dependencies: ["sluss": Dependency(git: "https://github.com/Sebbev/sluss", version: "0.1.0")],
+```
+
+then `use pkg.sluss`.

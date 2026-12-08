@@ -1,0 +1,217 @@
+# sluss: web APIs from plain functions. A handler is a function with typed
+# parameters and a typed result, and sluss reads its signature while
+# compiling to work out where each parameter comes from and what its
+# result becomes:
+#
+#     use pkg.sluss
+#
+#     fn get_user(id: int, db: Db): Result[User, ApiError] { … }
+#
+#     sluss.app(Services(db: Db()))
+#       >> sluss.get("/users/:id", get_user)
+#       >> sluss.serve(8080)
+#
+# A parameter is, in this order:
+#
+# - the request itself, for a parameter of type `http.Request`;
+# - a route wildcard, for one named like it (`id` for `:id`, `path` for
+#   `*path`), an `int` or a `string` (a wildcard the handler has no
+#   parameter for is a compile error at the route);
+# - a service, for one whose type is a field's type of the app's services
+#   struct (`db: Db`);
+# - a query parameter, for an `int`, `string`, `float` or `bool`, required,
+#   or none when absent if it is optional (`page: int?`);
+# - the body, read as JSON, for a struct.
+#
+# What can't be read is answered 400 saying why. The result is, by its
+# type: a `Response` as it is, `none` as 204, a `Result` whose `Ok` is
+# answered as below and whose `Err` is a `Problem` (its status, the error
+# as JSON), and anything else Jsonable as 200 with JSON.
+
+use std.http
+use std.http.{Handler, Request, Response}
+use std.json
+use std.reflect
+use std.strings
+
+# An error a handler can give: its status, with the error itself as the
+# JSON body.
+#
+#     impl sluss.Problem for ApiError {
+#       fn status(e: ApiError): int { e >> match { NotFound { 404 } NameTaken { 409 } } }
+#     }
+pub trait Problem {
+  fn status(problem: Self): int
+}
+
+# An API: its services (what handlers ask for by type), its routes, and the
+# middleware around them.
+pub struct App[S] {
+  services: S
+  router: http.Router = http.Router()
+  wrappers: [fn(Handler): Handler] = []
+}
+
+# An API whose handlers can ask for any of the services' fields by type.
+# With none to give, `sluss.app(none)`.
+pub fn app[S](services: S): App[S] { App(services: services) }
+
+# Handles GET requests to the pattern (`"/users/:id"`, as http.route reads
+# it) with the handler.
+pub fn get[S, F](app: App[S], comptime pattern: string, comptime handler: F): App[S] {
+  app >> on("GET", pattern, handler)
+}
+
+# Handles POST requests to the pattern with the handler.
+pub fn post[S, F](app: App[S], comptime pattern: string, comptime handler: F): App[S] {
+  app >> on("POST", pattern, handler)
+}
+
+# Handles PUT requests to the pattern with the handler.
+pub fn put[S, F](app: App[S], comptime pattern: string, comptime handler: F): App[S] {
+  app >> on("PUT", pattern, handler)
+}
+
+# Handles PATCH requests to the pattern with the handler.
+pub fn patch[S, F](app: App[S], comptime pattern: string, comptime handler: F): App[S] {
+  app >> on("PATCH", pattern, handler)
+}
+
+# Handles DELETE requests to the pattern with the handler.
+pub fn delete[S, F](app: App[S], comptime pattern: string, comptime handler: F): App[S] {
+  app >> on("DELETE", pattern, handler)
+}
+
+# Handles requests of the method to the pattern with the handler.
+pub fn on[S, F](app: App[S], comptime method: string, comptime pattern: string, comptime handler: F): App[S] {
+  check_route(pattern, handler)
+  app.services -> services
+  app with(router: app.router >> http.route("{method} {pattern}", fn(request) {
+    answer(services, request, pattern, handler) >> http.either
+  }))
+}
+
+# The API with middleware around it (`http.logged`, `http.cors([…])`), the
+# first added outermost.
+pub fn wrap[S](app: App[S], middleware: fn(Handler): Handler): App[S] {
+  app with(wrappers: app.wrappers >> push(middleware))
+}
+
+# The API as a handler, for http.serve or to call in tests.
+pub fn handler[S](app: App[S]): Handler {
+  app.router >> http.handler -> inner
+  app.wrappers >> std.lists.reverse -> outermost_last
+  inner -> mut wrapped
+  outermost_last >> for middleware { wrapped >> middleware => wrapped }
+  wrapped
+}
+
+# Serves the API on the port, on all of the machine's addresses.
+pub fn serve[S](app: App[S], port: int): Result[none, http.HttpError] {
+  http.Server(port: port, host: "0.0.0.0") >> http.serve(app >> handler)
+}
+
+# Every wildcard of the pattern is one of the handler's parameters, or
+# compiling stops at the route.
+fn check_route[F](comptime pattern: string, comptime handler: F) {
+  reflect.parameters(handler) >> for p { p.name } -> names
+  pattern >> strings.split("/") >> for segment {
+    if segment >> strings.starts_with(":") || segment >> strings.starts_with("*") {
+      segment >> strings.replace(":", "") >> strings.replace("*", "")
+    }
+  } -> wildcards
+  wildcards >> for wildcard {
+    if !(names >> has(wildcard)) {
+      reflect.compile_error("the route {pattern} has '{wildcard}', but {reflect.name(handler)} has no parameter named so")
+    }
+  }
+}
+
+# The handler called with each parameter read from where it comes from,
+# and its result as a response.
+fn answer[S, F](services: S, request: Request, comptime pattern: string, comptime handler: F): Result[Response, Response] {
+  reflect.call(handler, fn(p) {
+    reflect.name(p.type) -> type_name
+    reflect.fields(S) >> for f { if reflect.name(f.type) == type_name { f } } -> services_of
+    if type_name == "Request" {
+      request
+    } else "{pattern}/" >> strings.contains(":{p.name}/") || "{pattern}/" >> strings.contains("*{p.name}/") {
+      if type_name == "int" {
+        request >> http.param_int(p.name)?
+      } else type_name == "string" {
+        request >> http.param(p.name)?
+      } else {
+        reflect.compile_error("'{p.name}' comes from the route, so it is an int or a string, not {type_name}")
+      }
+    } else services_of >> length > 0 {
+      services >> reflect.get(services_of >> std.lists.first)
+    } else type_name == "int" {
+      request >> http.query_int(p.name)? ?? return Err(missing(p.name))
+    } else type_name == "int?" {
+      request >> http.query_int(p.name)?
+    } else type_name == "string" {
+      request >> query_text(p.name) ?? return Err(missing(p.name))
+    } else type_name == "string?" {
+      request >> query_text(p.name)
+    } else type_name == "float" {
+      request >> query_float(p.name)? ?? return Err(missing(p.name))
+    } else type_name == "float?" {
+      request >> query_float(p.name)?
+    } else type_name == "bool" {
+      request >> query_bool(p.name)? ?? return Err(missing(p.name))
+    } else type_name == "bool?" {
+      request >> query_bool(p.name)?
+    } else reflect.kind(p.type) == "struct" {
+      request >> http.body_json?
+    } else {
+      reflect.compile_error(
+        "sluss can't tell where '{p.name}' comes from: a {type_name} isn't a route wildcard, a service, a query parameter or a body")
+    }
+  }) -> result
+  # what the handler gives, as a response, by its type
+  reflect.name(reflect.returns(handler)) -> returned
+  if returned == "Response" {
+    Ok(result)
+  } else returned == "none" {
+    Ok(Response(status: 204))
+  } else returned == "Result" {
+    result >> match {
+      Ok(value) { Ok(http.json(value)) }
+      Err(problem) { Err(problem >> problem_response) }
+    }
+  } else {
+    Ok(http.json(result))
+  }
+}
+
+# A handler's error as its response: its status, the error as JSON.
+fn problem_response[E: Problem + std.json.Jsonable](problem: E): Response {
+  problem >> http.json >> http.with_status(problem >> status)
+}
+
+fn query_text(request: Request, name: string): string? {
+  if request.query >> has(name) { request.query >> get_or(name, "") } else { none }
+}
+
+fn missing(name: string): Response { "the query has no '{name}'" >> http.bad_request }
+
+fn query_float(request: Request, name: string): Result[float?, Response] {
+  if !(request.query >> has(name)) { return Ok(none) }
+  request.query >> get_or(name, "") -> text
+  text >> parse_float >> match {
+    Ok(f) { Ok(f) }
+    Err(_) { Err("'{name}' must be a number, found \"{text}\"" >> http.bad_request) }
+  }
+}
+
+fn query_bool(request: Request, name: string): Result[bool?, Response] {
+  if !(request.query >> has(name)) { return Ok(none) }
+  request.query >> get_or(name, "") -> text
+  if text == "true" {
+    Ok(true)
+  } else text == "false" {
+    Ok(false)
+  } else {
+    Err("'{name}' must be true or false, found \"{text}\"" >> http.bad_request)
+  }
+}

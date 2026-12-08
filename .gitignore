@@ -1,0 +1,4 @@
+# Built programs
+build/
+# Fetched packages (fors.lock says which)
+.fors/

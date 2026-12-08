@@ -1,0 +1,56 @@
+use pkg.sluss
+use std.http
+use std.json
+
+struct User: json.Jsonable { id: int, name: string }
+struct NewUser: json.Jsonable { name: string }
+
+@json.Names(cases: json.Snake)
+enum ApiError: json.Jsonable { NotFound, NameTaken }
+
+impl sluss.Problem for ApiError {
+  fn status(e: ApiError): int { e >> match { NotFound { 404 } NameTaken { 409 } } }
+}
+
+struct Db { users: [int: User] = [1: User(id: 1, name: "Ada")] }
+struct Services { db: Db }
+
+fn get_user(id: int, db: Db): Result[User, ApiError] {
+  db.users >> get(id) ?? return Err(NotFound) -> user
+  Ok(user)
+}
+
+fn search(q: string, page: int?, db: Db): [User] {
+  page ?? 1 -> _page
+  db.users >> std.maps.values >> std.lists.filter(fn(u) { u.name >> std.strings.contains(q) })
+}
+
+fn create_user(body: NewUser, db: Db): Result[User, ApiError] {
+  if db.users >> std.maps.values >> std.lists.any(fn(u) { u.name == body.name }) { return Err(NameTaken) }
+  Ok(User(id: 2, name: body.name))
+}
+
+fn health(): string { "ok" }
+
+sluss.app(Services(db: Db()))
+  >> sluss.get("/users/:id", get_user)
+  >> sluss.get("/users", search)
+  >> sluss.post("/users", create_user)
+  >> sluss.get("/health", health)
+  >> sluss.handler -> app
+
+fn ask(app: http.Handler, request: http.Request) {
+  request >> app -> response
+  response.body >> std.binary.to_text ?? "" -> body
+  "{response.status} {body}" >> print
+}
+
+ask(app, http.request(http.Get, "/users/1"))
+ask(app, http.request(http.Get, "/users/9"))
+ask(app, http.request(http.Get, "/users/x"))
+ask(app, http.request(http.Get, "/users?q=A"))
+ask(app, http.request(http.Get, "/users"))
+ask(app, http.request(http.Post, "/users") with(body: "\{\"name\": \"Grace\"}" >> bytes))
+ask(app, http.request(http.Post, "/users") with(body: "\{\"name\": \"Ada\"}" >> bytes))
+ask(app, http.request(http.Post, "/users") with(body: "\{}" >> bytes))
+ask(app, http.request(http.Get, "/health"))

@@ -1,0 +1,6 @@
+Project(
+  name: "sluss_tests",
+  dependencies: [
+    "sluss": Dependency(path: ".."),
+  ],
+)

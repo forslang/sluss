@@ -1,0 +1,111 @@
+# Where a handler's parameters come from, and what its result becomes.
+
+use pkg.sluss
+use std.http
+use std.http.{Request, Response}
+use std.json
+
+struct Item: json.Jsonable { id: int, name: string }
+struct NewItem: json.Jsonable { name: string }
+
+enum Failure: json.Jsonable { Missing, Taken }
+
+impl sluss.Problem for Failure {
+  fn status(f: Failure): int { f >> match { Missing { 404 } Taken { 409 } } }
+}
+
+struct Store { items: [int: Item] = [1: Item(id: 1, name: "lamp")] }
+struct Clock { now: string = "noon" }
+struct Services { store: Store, clock: Clock }
+
+fn item(id: int, store: Store): Result[Item, Failure] {
+  store.items >> get(id) ?? return Err(Missing) -> found
+  Ok(found)
+}
+
+fn file(path: string): string { "file {path}" }
+
+fn search(q: string, page: int?, exact: bool?, store: Store): [string] {
+  store.items >> std.maps.values >> std.lists.filter(fn(i) {
+    if exact ?? false { i.name == q } else { i.name >> std.strings.contains(q) }
+  }) >> std.lists.map(fn(i) { "{i.name} p{page ?? 1}" })
+}
+
+fn add(body: NewItem, store: Store): Result[Item, Failure] {
+  if store.items >> std.maps.values >> std.lists.any(fn(i) { i.name == body.name }) { return Err(Taken) }
+  Ok(Item(id: 2, name: body.name))
+}
+
+fn remove(id: int): none { }
+
+fn time(clock: Clock): string { clock.now }
+
+fn raw(request: Request): Response { "raw {request.path}" >> http.text >> http.with_status(202) }
+
+fn make_app(): http.Handler {
+  sluss.app(Services(store: Store(), clock: Clock()))
+    >> sluss.get("/items/:id", item)
+    >> sluss.get("/files/*path", file)
+    >> sluss.get("/items", search)
+    >> sluss.post("/items", add)
+    >> sluss.delete("/items/:id", remove)
+    >> sluss.get("/time", time)
+    >> sluss.get("/raw", raw)
+    >> sluss.handler
+}
+
+fn ask(request: Request): string {
+  make_app() -> app
+  request >> app -> response
+  response.body >> std.binary.to_text ?? "" -> body
+  "{response.status} {body}"
+}
+
+fn ask_get(target: string): string { http.request(http.Get, target) >> ask }
+
+fn ask_post(target: string, body: string): string { http.request(http.Post, target) with(body: body >> bytes) >> ask }
+
+test "a route wildcard is read as its parameter's type" {
+  ask_get("/items/1") >> assert_eq("200 \{\"id\":1,\"name\":\"lamp\"}")
+  ask_get("/items/x") >> assert_eq("400 'id' must be a whole number, found \"x\"")
+  ask_get("/files/a/b.txt") >> assert_eq("200 \"file a/b.txt\"")
+}
+
+test "an Err is answered with its Problem's status" {
+  ask_get("/items/9") >> assert_eq("404 \"Missing\"")
+  ask_post("/items", "\{\"name\": \"lamp\"}") >> assert_eq("409 \"Taken\"")
+}
+
+test "query parameters are required unless optional" {
+  ask_get("/items?q=la") >> assert_eq("200 [\"lamp p1\"]")
+  ask_get("/items?q=la&page=3") >> assert_eq("200 [\"lamp p3\"]")
+  ask_get("/items?q=la&exact=true") >> assert_eq("200 []")
+  ask_get("/items") >> assert_eq("400 the query has no 'q'")
+  ask_get("/items?q=la&page=x") >> assert_eq("400 'page' must be a whole number, found \"x\"")
+  ask_get("/items?q=la&exact=yes") >> assert_eq("400 'exact' must be true or false, found \"yes\"")
+}
+
+test "a struct parameter is the body" {
+  ask_post("/items", "\{\"name\": \"desk\"}") >> assert_eq("200 \{\"id\":2,\"name\":\"desk\"}")
+  ask_post("/items", "\{}") >> assert_eq("400 the body isn't what was wanted: name is missing")
+}
+
+test "services are given by type" {
+  ask_get("/time") >> assert_eq("200 \"noon\"")
+}
+
+test "none is 204, a Response is sent as it is" {
+  http.request(http.Delete, "/items/1") >> ask >> assert_eq("204 ")
+  ask_get("/raw") >> assert_eq("202 raw /raw")
+}
+
+test "middleware wraps the app" {
+  fn tagged(inner: http.Handler): http.Handler {
+    fn(request) { request >> inner >> http.with_header("x-tag", "yes") }
+  }
+  sluss.app(none) >> sluss.get("/time", fn_time) >> sluss.wrap(tagged) >> sluss.handler -> wrapped
+  http.request(http.Get, "/time") >> wrapped -> response
+  response.headers >> get_or("x-tag", "") >> assert_eq("yes")
+}
+
+fn fn_time(): string { "now" }

@@ -1,0 +1,5 @@
+# Written by 'fors fetch': the exact packages this project uses.
+# Commit it with the project, and leave it to fors to change.
+
+[sluss]
+path = ../..
