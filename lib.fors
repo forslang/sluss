@@ -589,6 +589,8 @@ fn constrained(schema: Json, constraints: [validation.Constraint]): Json {
       validation.AtLeast(value) { if value >> number -> n { [("minimum", n)] } else { [] } }
       validation.AtMost(value) { if value >> number -> n { [("maximum", n)] } else { [] } }
       validation.Email { [("format", Text("email"))] }
+      # JSON Schema's pattern matches anywhere in the text; the rule wants the whole of it
+      validation.Pattern(pattern) { [("pattern", Text("^(?:{pattern})$"))] }
       validation.OneOf(values) { [("enum", Array(values >> for v { v >> number ?? (v >> plain) }))] }
     } >> for (key, value) { entries >> set(key, value) => entries }
   }

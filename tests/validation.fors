@@ -3,7 +3,7 @@
 
 use pkg.sluss
 use pkg.validation
-use pkg.validation.{at_least, chars, done, each, email, field, items, nested, not_blank}
+use pkg.validation.{at_least, chars, done, each, email, field, items, matches, nested, not_blank}
 use std.http
 use std.http.{Request}
 use std.json
@@ -12,7 +12,7 @@ struct Address: json.Jsonable { street: string, zip_code: string }
 
 impl validation.Validate for Address {
   fn rules(): validation.Rules[Address] {
-    validation.of(Address) >> field("zip_code") >> chars(5..=5) >> done
+    validation.of(Address) >> field("zip_code") >> chars(5..=5) >> matches(r"[0-9]+") >> done
   }
 }
 
@@ -96,7 +96,7 @@ test "the document holds what the rules check, and the 422" {
   doc >> at(["components", "schemas", "NewOrder", "properties", "lines", "minItems"]) >> assert_eq("1")
   doc >> at(["components", "schemas", "NewOrder", "properties", "lines", "maxItems"]) >> assert_eq("3")
   doc >> at(["components", "schemas", "Address", "properties", "zip_code"])
-    >> assert_eq("\{\"maxLength\":5,\"minLength\":5,\"type\":\"string\"}")
+    >> assert_eq("\{\"maxLength\":5,\"minLength\":5,\"pattern\":\"^(?:[0-9]+)$\",\"type\":\"string\"}")
   doc >> at(["components", "schemas", "Line", "properties", "amount"])
     >> assert_eq("\{\"format\":\"int64\",\"minimum\":1,\"type\":\"integer\"}")
   doc >> at(["paths", "/orders", "post", "responses", "422", "description"]) >> assert_eq("\"the request breaks its rules\"")

@@ -204,7 +204,8 @@ the JSON names it (`userName` under `@json.Names(fields: json.Camel)`, `address.
 
 A body that isn't JSON, or isn't the type's shape, is still a 400. The OpenAPI document
 describes what the rules check on each field (`minLength`, `maxLength`, `minimum`,
-`maximum`, `minItems`, `maxItems`, `format: email`, `enum`) and lists the 422 for routes whose
+`maximum`, `minItems`, `maxItems`, `format: email`, `enum`, and `pattern` for `matches`,
+anchored so the whole text must match) and lists the 422 for routes whose
 body has rules.
 
 Query and path parameters with rules go in a struct deriving `sluss.Query`, read field by
@@ -327,7 +328,7 @@ that takes more than the handler goes in a lambda:
 In your `fors.project`:
 
 ```fors
-dependencies: ["sluss": Dependency(git: "https://github.com/forslang/sluss", version: "0.1.17")],
+dependencies: ["sluss": Dependency(git: "https://github.com/forslang/sluss", version: "0.1.18")],
 ```
 
 then `use pkg.sluss`.

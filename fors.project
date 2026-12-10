@@ -2,6 +2,6 @@ Project(
   name: "sluss",
   lib: "lib.fors",
   dependencies: [
-    "validation": Dependency(git: "https://github.com/forslang/validation", version: "0.1.0"),
+    "validation": Dependency(git: "https://github.com/forslang/validation", version: "0.1.1"),
   ],
 )
