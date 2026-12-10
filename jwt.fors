@@ -1,0 +1,111 @@
+# JSON Web Tokens (RFC 7519) signed with HMAC-SHA256, "HS256": a struct
+# of claims written as a token a client keeps and sends back, which only
+# the holder of the secret could have signed.
+#
+#     struct Claims: json.Jsonable { sub: int, name: string }
+#
+#     Claims(sub: 7, name: "Ada") >> sluss.jwt.sign(secret, durations.hours(1)) -> token
+#     token >> sluss.jwt.verify(secret) -> claims: Result[Claims, sluss.jwt.TokenError]
+#
+# A token is checked against its signature, its algorithm (HS256 only, so
+# a token saying "none" is refused) and the times it holds: `exp`, when it
+# stops being good, and `nbf`, when it starts. The secret is bytes, at
+# least 32 of them random (`crypto.random_bytes(32)`), kept out of the
+# code: read from the environment, say.
+
+use std.binary
+use std.crypto
+use std.json
+use std.json.{Json, Jsonable}
+use std.reflect
+use std.strings
+use std.time.{durations, timestamps}
+
+# Why a token wasn't accepted.
+pub enum TokenError {
+  # not three parts of base64url JSON, the first two objects
+  Malformed
+  # signed with another algorithm than HS256
+  Unsupported(algorithm: string)
+  # its signature isn't the secret's
+  BadSignature
+  # past its `exp`
+  Expired
+  # before its `nbf`
+  NotYetValid
+  # signed, but its claims aren't the type wanted
+  Claims(message: string)
+}
+
+# The claims signed with the secret as a token, good for the lifetime from
+# now: `iat` (when it was issued) and `exp` (when it stops being good) are
+# added as seconds since 1970, over fields of the claims with those names.
+pub fn sign[T: Jsonable](claims: T, secret: bytes, lifetime: durations.Duration): string {
+  if reflect.kind(T) != "struct" {
+    reflect.compile_error("a token's claims are a struct, written as a JSON object, not {reflect.name(T)}")
+  }
+  seconds_now() -> now
+  claims >> json.to_json >> json.as_object ?? [:] -> fields
+  fields >> set("iat", Int(now)) >> set("exp", Int(now + (lifetime >> durations.to_seconds))) -> payload
+  ["alg": Text("HS256"), "typ": Text("JWT")] -> header
+  "{Object(header) >> part}.{Object(payload) >> part}" -> signed
+  "{signed}.{signed >> signature(secret)}"
+}
+
+# The token's claims, if the secret signed it and it is good now; its
+# claims are read as the type wanted where it is used, as json.decode
+# reads text.
+pub fn verify[T: Jsonable](token: string, secret: bytes): Result[T, TokenError] {
+  token >> strings.split(".") >> match {
+    [h, p, s] { (h, p, s) }
+    _ { return Err(Malformed) }
+  } -> (header, payload, given)
+  header >> read ?? return Err(Malformed) -> head
+  head >> json.field("alg") ?>> json.as_text ?? "" -> algorithm
+  if algorithm != "HS256" { return Err(Unsupported(algorithm: algorithm)) }
+  given >> binary.from_base64url ?? return Err(Malformed) -> mac
+  "{header}.{payload}" >> bytes >> crypto.hmac_sha256(secret) -> expected
+  if !crypto.equal(mac, expected) { return Err(BadSignature) }
+  payload >> read ?? return Err(Malformed) -> claims
+  seconds_now() -> now
+  if claims >> json.field("exp") ?>> json.as_int -> exp {
+    if now >= exp { return Err(Expired) }
+  }
+  if claims >> json.field("nbf") ?>> json.as_int -> nbf {
+    if now < nbf { return Err(NotYetValid) }
+  }
+  json.from_json(claims, "") -> read_claims: Result[T, json.JsonError]
+  read_claims >> match {
+    Ok(value) { Ok(value) }
+    Err(e) { Err(Claims(message: e.message)) }
+  }
+}
+
+# What went wrong, in words, for a 401's detail.
+pub fn describe(error: TokenError): string {
+  error >> match {
+    Malformed { "the token isn't a JSON web token" }
+    Unsupported(algorithm) { "the token is signed with {algorithm}, not HS256" }
+    BadSignature { "the token's signature isn't valid" }
+    Expired { "the token has expired" }
+    NotYetValid { "the token isn't valid yet" }
+    Claims(message) { "the token's claims aren't what was expected: {message}" }
+  }
+}
+
+fn part(value: Json): string { value >> json.stringify >> bytes >> binary.to_base64url }
+
+fn signature(signed: string, secret: bytes): string {
+  signed >> bytes >> crypto.hmac_sha256(secret) >> binary.to_base64url
+}
+
+# A part of a token as the JSON object it holds.
+fn read(part: string): Json? {
+  part >> binary.from_base64url ?? return none -> data
+  data >> binary.to_text ?? return none -> text
+  text >> json.parse ?? return none -> value
+  value >> json.as_object ?? return none
+  value
+}
+
+fn seconds_now(): int { timestamps.now().nanoseconds / 1000000000 }

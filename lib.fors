@@ -43,7 +43,11 @@
 # The routes describe themselves as an OpenAPI document: `sluss.openapi`
 # gives it, `sluss.with_openapi` serves it, and `sluss.with_docs` serves a
 # page showing it.
+#
+# `sluss.jwt` signs and checks JSON web tokens, and `sluss.bearer` reads one
+# from a request, for a FromRequest proving who sent it.
 
+pub use jwt
 use pkg.validation
 use std.http
 use std.http.{Handler, Request, Response}
@@ -78,6 +82,15 @@ pub trait Problem {
 #     fn me(user: User): User { user }
 pub trait FromRequest {
   fn from_request(request: Request): Result[Self, Response]
+}
+
+# The token in a request's `Authorization: Bearer …` header, or none when
+# it has none (or another scheme): what a FromRequest reading a bearer
+# token starts from.
+pub fn bearer(request: Request): string? {
+  request >> http.header("authorization") ?? return none -> value
+  strings.split_once(value >> strings.trim, " ") ?? return none -> (scheme, token)
+  if scheme >> strings.lower == "bearer" { token >> strings.trim } else { none }
 }
 
 # Derived by a struct whose fields are read from the query string (and a

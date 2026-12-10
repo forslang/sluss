@@ -1,0 +1,99 @@
+# Signing and checking JSON web tokens, and a FromRequest reading one.
+
+use pkg.sluss
+use pkg.sluss.jwt
+use std.binary
+use std.http
+use std.http.{Request, Response}
+use std.json
+use std.time.{durations}
+
+struct Claims: json.Jsonable { sub: int, name: string }
+struct Example: json.Jsonable { sub: string, name: string }
+
+fn secret(): bytes { "a secret of at least thirty-two bytes" >> bytes }
+
+fn claims_of(token: string): Result[Claims, jwt.TokenError] { token >> jwt.verify(secret()) }
+
+test "a signed token reads back" {
+  Claims(sub: 7, name: "Ada") >> jwt.sign(secret(), durations.hours(1)) -> token
+  token >> claims_of >> assert_eq(Ok(Claims(sub: 7, name: "Ada")))
+}
+
+test "jwt.io's example token is accepted" {
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" -> token
+  token >> jwt.verify("your-256-bit-secret" >> bytes) -> example: Result[Example, jwt.TokenError]
+  example >> assert_eq(Ok(Example(sub: "1234567890", name: "John Doe")))
+}
+
+test "another secret's token is refused" {
+  Claims(sub: 7, name: "Ada") >> jwt.sign("another secret" >> bytes, durations.hours(1)) -> token
+  token >> claims_of >> assert_eq(Err(jwt.BadSignature))
+}
+
+test "a changed payload is refused" {
+  Claims(sub: 7, name: "Ada") >> jwt.sign(secret(), durations.hours(1)) >> std.strings.split(".") -> parts
+  "\{\"sub\":1,\"name\":\"Root\",\"exp\":9999999999\}" >> bytes >> binary.to_base64url -> forged
+  "{parts >> get(0) ?? ""}.{forged}.{parts >> get(2) ?? ""}" >> claims_of >> assert_eq(Err(jwt.BadSignature))
+}
+
+test "an expired token is refused" {
+  Claims(sub: 7, name: "Ada") >> jwt.sign(secret(), durations.seconds(-10)) >> claims_of >> assert_eq(Err(jwt.Expired))
+}
+
+test "a token signed with none is refused" {
+  "\{\"alg\":\"none\"\}" >> bytes >> binary.to_base64url -> header
+  "\{\"sub\":7,\"name\":\"Ada\"\}" >> bytes >> binary.to_base64url -> payload
+  "{header}.{payload}." >> claims_of >> assert_eq(Err(jwt.Unsupported(algorithm: "none")))
+}
+
+test "something that isn't a token is refused" {
+  "hello" >> claims_of >> assert_eq(Err(jwt.Malformed))
+  "a.b.c" >> claims_of >> assert_eq(Err(jwt.Malformed))
+}
+
+test "claims of another shape are refused" {
+  Example(sub: "x", name: "Ada") >> jwt.sign(secret(), durations.hours(1)) >> claims_of >> match {
+    Err(jwt.Claims(message)) { message >> std.strings.contains("sub") >> assert }
+    other { other >> assert_eq(Err(jwt.Malformed)) }
+  }
+}
+
+fn authorized(request: Request, value: string): Request {
+  request with(headers: request.headers >> set("authorization", value))
+}
+
+test "a bearer token is read from Authorization" {
+  http.request(http.Get, "/") >> authorized("Bearer abc.def") >> sluss.bearer >> assert_eq("abc.def")
+  http.request(http.Get, "/") >> authorized("Basic abc") >> sluss.bearer >> assert_eq(none)
+  http.request(http.Get, "/") >> sluss.bearer >> assert_eq(none)
+}
+
+@sluss.Auth(scheme: sluss.Bearer)
+struct User { id: int, name: string }
+
+impl sluss.FromRequest for User {
+  fn from_request(request: Request): Result[User, Response] {
+    request >> sluss.bearer ?? return Err(sluss.problem(401, "sign in")) -> token
+    token >> claims_of >> std.results.map_error(fn(e) { sluss.problem(401, e >> jwt.describe) })? -> claims
+    Ok(User(id: claims.sub, name: claims.name))
+  }
+}
+
+fn me(user: User): string { "{user.id} {user.name}" }
+
+fn api(): http.Handler { sluss.app(none) >> sluss.get("/me", me) >> sluss.handler }
+
+test "a handler gets the user a token names" {
+  Claims(sub: 7, name: "Ada") >> jwt.sign(secret(), durations.hours(1)) -> token
+  http.request(http.Get, "/me") >> authorized("Bearer {token}") >> api()() -> answer
+  answer.status >> assert_eq(200)
+  answer.body >> binary.to_text >> assert_eq(Ok("\"7 Ada\""))
+}
+
+test "without a good token the answer is 401" {
+  http.request(http.Get, "/me") >> api()() -> none_given
+  none_given.status >> assert_eq(401)
+  http.request(http.Get, "/me") >> authorized("Bearer x.y.z") >> api()() -> bad
+  bad.status >> assert_eq(401)
+}

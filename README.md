@@ -89,6 +89,45 @@ fn me(user: User): User { user }
 
 Such a parameter is neither a query parameter nor the body in the OpenAPI document.
 
+## Tokens
+
+`sluss.jwt` signs and checks JSON web tokens (HS256, RFC 7519): a struct of claims becomes a
+token only the holder of the secret could have made, which a client keeps and sends back.
+`sluss.bearer` reads one from `Authorization: Bearer …`, so a `FromRequest` checking it is a
+few lines:
+
+```fors fragment
+use pkg.sluss.jwt
+
+struct Claims: json.Jsonable { sub: int, name: string }
+
+# 32 random bytes or more, kept out of the code
+"JWT_SECRET" >> env.get >> expect("set JWT_SECRET") >> bytes -> secret
+
+# after checking a password with crypto.verify_password
+Claims(sub: user.id, name: user.name) >> jwt.sign(secret, durations.hours(12)) -> token
+
+@sluss.Auth(scheme: sluss.Bearer)
+struct User { id: int, name: string }
+
+impl sluss.FromRequest for User {
+  fn from_request(request: http.Request): Result[User, http.Response] {
+    request >> sluss.bearer ?? return Err(sluss.problem(401, "sign in")) -> token
+    token >> jwt.verify(secret) -> checked: Result[Claims, jwt.TokenError]
+    checked >> results.map_error(fn(e) { sluss.problem(401, e >> jwt.describe) })? -> claims
+    Ok(User(id: claims.sub, name: claims.name))
+  }
+}
+```
+
+`jwt.sign(claims, secret, lifetime)` adds `iat` and `exp` (seconds since 1970).
+`jwt.verify(token, secret)` gives the claims, read as the type wanted where it stands, or a
+`jwt.TokenError`: `Malformed`, `Unsupported` (any algorithm but HS256, so `none` is
+refused), `BadSignature` (compared in constant time), `Expired`, `NotYetValid` (before its
+`nbf`) or `Claims` (signed, but not the type wanted); `jwt.describe` puts one in words. The
+same token can go in a cookie instead: `http.with_cookie` sets it, `http.cookies(request)`
+reads it back (and `@sluss.Auth(scheme: sluss.Cookie, name: "session")` describes it).
+
 ## Results
 
 | Result | Response |
@@ -288,7 +327,7 @@ that takes more than the handler goes in a lambda:
 In your `fors.project`:
 
 ```fors
-dependencies: ["sluss": Dependency(git: "https://github.com/forslang/sluss", version: "0.1.8")],
+dependencies: ["sluss": Dependency(git: "https://github.com/forslang/sluss", version: "0.1.17")],
 ```
 
 then `use pkg.sluss`.
