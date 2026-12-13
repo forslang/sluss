@@ -332,3 +332,8 @@ dependencies: ["sluss": Dependency(git: "https://github.com/forslang/sluss", ver
 ```
 
 then `use pkg.sluss`.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
