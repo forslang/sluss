@@ -1,0 +1,73 @@
+# Values made from the request by functions among the app's services.
+
+use pkg.sluss
+use std.http
+use std.http.{Request, Response}
+use std.json
+
+@sluss.Auth(scheme: sluss.Header, name: "X-Key")
+struct Caller: json.Jsonable { name: string, admin: bool }
+
+struct Services {
+  greeting: string
+  caller: fn(Request): Result[Caller, Response]
+  maybe: fn(Request): Result[Caller?, Response]
+}
+
+# The callers the app knows, by their key: given when the app is set up.
+fn services(keys: [string: Caller]): Services {
+  Services(
+    greeting: "hello",
+    caller: fn(request) {
+      request >> http.header("x-key") ?? return Err(sluss.problem(401, "no key")) -> key
+      keys >> get(key) ?? return Err(sluss.problem(403, "unknown key")) -> caller
+      Ok(caller)
+    },
+    maybe: fn(request) { Ok(request >> http.header("x-key") ?>> then k { keys >> get(k) }) },
+  )
+}
+
+fn whoami(greeting: string, caller: Caller): string { "{greeting}, {caller.name}" }
+
+fn perhaps(caller: Caller?): string { caller ?>> then c { c.name } ?? "nobody" }
+
+fn api(): http.Handler {
+  sluss.app(services(["k1": Caller(name: "Ada", admin: true)]))
+    >> sluss.get("/whoami", whoami)
+    >> sluss.get("/perhaps", perhaps)
+    >> sluss.handler
+}
+
+fn ask(target: string, key: string?): string {
+  api() -> handler
+  http.request(http.Get, target) -> request
+  if key -> k { request with(headers: ["x-key": k]) } else { request } >> handler -> response
+  "{response.status} {response.body >> std.binary.to_text ?? ""}"
+}
+
+test "a services function makes the value from the request" {
+  ask("/whoami", "k1") >> assert_eq("200 \"hello, Ada\"")
+}
+
+test "its Err is answered instead" {
+  (ask("/whoami", none) >> std.strings.starts_with("401")) >> assert
+  (ask("/whoami", "k2") >> std.strings.starts_with("403")) >> assert
+}
+
+test "an optional value is made by a function giving one" {
+  ask("/perhaps", "k1") >> assert_eq("200 \"Ada\"")
+  ask("/perhaps", none) >> assert_eq("200 \"nobody\"")
+}
+
+test "it isn't a parameter of the OpenAPI document" {
+  sluss.app(services([:])) >> sluss.get("/whoami", whoami) >> sluss.openapi("t", "1") >> json.stringify -> document
+  (document >> std.strings.contains("\"caller\"")) >> assert_eq(false)
+  (document >> std.strings.contains("\"greeting\"")) >> assert_eq(false)
+}
+
+test "its Auth marks the route in the OpenAPI document" {
+  sluss.app(services([:])) >> sluss.get("/whoami", whoami) >> sluss.get("/perhaps", perhaps) >> sluss.openapi("t", "1")
+    >> json.stringify -> document
+  (document >> std.strings.contains("X-Key")) >> assert
+  (document >> std.strings.contains("\"401\"")) >> assert
+}

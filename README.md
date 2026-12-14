@@ -47,6 +47,7 @@ Each parameter is, in this order:
 | `request: http.Request` | the request itself |
 | named like a wildcard (`id` for `:id`, `path` for `*path`) | the route, an `int` or a `string` (400 when it isn't one) |
 | a type that is a field's type of the app's services (`db: Db`) | the services, given to `sluss.app` |
+| a type `T` a services field makes, `fn(Request): Result[T, Response]` (`user: User`) | made from the request by that function; its `Err` is the answer instead |
 | a type implementing `sluss.FromRequest` (`user: User`) | made from the request; its `Err` is the answer instead |
 | an `int`, `string`, `float` or `bool` | the query; required, or none when absent if optional (`page: int?`) |
 | a struct deriving `sluss.Query` | its fields, from the query (and the route, for one named like a wildcard) |
@@ -86,6 +87,37 @@ impl sluss.FromRequest for User {
 
 fn me(user: User): User { user }
 ```
+
+`from_request` gets only the request. When making the value needs what the app is set up
+with (its database, an authentication setup, keys fetched at startup), give the services a
+function making it instead, a closure over those:
+
+```fors fragment
+struct Services {
+  db: sqlite.Db
+  user: fn(http.Request): Result[User, http.Response]
+}
+
+fn services(db: sqlite.Db): Services {
+  Services(
+    db: db,
+    user: fn(request) {
+      request >> sluss.bearer ?? return Err(sluss.problem(401, "sign in")) -> token
+      db >> sqlite.query_one("select id, name from users where token = ?", token) -> found: Result[User?, sqlite.SqlError]
+      found >> match {
+        Ok(user) { if user -> u { Ok(u) } else { Err(sluss.problem(403, "who are you?")) } }
+        Err(_) { Err(sluss.problem(500, "the database failed")) }
+      }
+    },
+  )
+}
+
+fn me(user: User): User { user }
+```
+
+A handler taking a `User` gets what `services.user` makes of the request, as for a
+`FromRequest`. A function giving `Result[User?, Response]` makes a `user: User?` parameter,
+for routes open to anyone that say more to someone signed in.
 
 Such a parameter is neither a query parameter nor the body in the OpenAPI document.
 

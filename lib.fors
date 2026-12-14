@@ -19,8 +19,11 @@
 #   parameter for is a compile error at the route);
 # - a service, for one whose type is a field's type of the app's services
 #   struct (`db: Db`);
-# - a value made from the request, for one whose type implements
-#   `FromRequest` (`user: User`, from a token);
+# - a value made from the request, for one whose type `T` a services
+#   field makes, `fn(Request): Result[T, Response]` (`user: User`, by a
+#   function given the app's database or auth when the app is set up),
+#   or whose type implements `FromRequest`; an `Err` is answered instead of
+#   calling the handler;
 # - a query parameter, for an `int`, `string`, `float` or `bool`, required,
 #   or none when absent if it is optional (`page: int?`);
 # - a struct deriving `Query`, its fields from the query string (and the
@@ -70,7 +73,9 @@ pub trait Problem {
 
 # A value worked out from each request, such as the user a token names:
 # a handler taking one gets it, and its Err is the answer instead (a 401,
-# say), the handler not running.
+# say), the handler not running. `from_request` gets only the request; to
+# make one with the app's database or keys, give the services a function
+# `fn(Request): Result[User, Response]` instead.
 #
 #     impl sluss.FromRequest for User {
 #       fn from_request(request: http.Request): Result[User, http.Response] {
@@ -100,7 +105,8 @@ pub fn bearer(request: Request): string? {
 # an int, float, text or bool, optional or not.
 pub trait Query {}
 
-# Written before a type implementing FromRequest, how a request proves who
+# Written before a type implementing FromRequest (or made by a services
+# function), how a request proves who
 # sent it, so the OpenAPI document marks the routes taking one as needing
 # it (with a 401 answer):
 #
@@ -372,7 +378,12 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     } else {
       []
     } -> services_of
-    if type_name == "Request" || services_of >> length > 0 || reflect.implements(p.type, FromRequest) {
+    if reflect.kind(S) == "struct" {
+      reflect.fields(S) >> for f { if reflect.name(f.type) == "fn(Request): Result[{type_name}, Response]" { f } }
+    } else {
+      []
+    } -> makers_of
+    if type_name == "Request" || services_of >> length > 0 || makers_of >> length > 0 || reflect.implements(p.type, FromRequest) {
       []
     } else "{pattern}/" >> strings.contains(":{p.name}/") || "{pattern}/" >> strings.contains("*{p.name}/") {
       [ParamInfo(name: p.name, place: "path", type_name: type_name, required: true)]
@@ -409,7 +420,12 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     } else {
       []
     } -> services_of
-    if reflect.kind(p.type) == "struct" && type_name != "Request" && services_of >> length == 0 &&
+    if reflect.kind(S) == "struct" {
+      reflect.fields(S) >> for f { if reflect.name(f.type) == "fn(Request): Result[{type_name}, Response]" { f } }
+    } else {
+      []
+    } -> makers_of
+    if reflect.kind(p.type) == "struct" && type_name != "Request" && services_of >> length == 0 && makers_of >> length == 0 &&
       !reflect.implements(p.type, FromRequest) && !reflect.implements(p.type, Query) {
       types_of(p.type, [])
     } else {
@@ -490,7 +506,14 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
   } -> responses
 
   reflect.parameters(handler) >> for p {
-    if reflect.kind(p.type) != "other" && reflect.implements(p.type, FromRequest) && reflect.has(p.type, Auth) {
+    reflect.name(p.type) -> type_name
+    if reflect.kind(S) == "struct" {
+      reflect.fields(S) >> for f { if reflect.name(f.type) == "fn(Request): Result[{type_name}, Response]" { f } }
+    } else {
+      []
+    } -> makers_of
+    if reflect.kind(p.type) != "other" && (reflect.implements(p.type, FromRequest) || makers_of >> length > 0) &&
+      reflect.has(p.type, Auth) {
       reflect.attribute(p.type, Auth) ?? Auth() -> auth
       (reflect.name(p.type), Auth(scheme: auth.scheme, name: auth.name))
     }
@@ -1143,6 +1166,11 @@ fn respond[S, F](services: S, request: Request, comptime pattern: string, compti
     } else {
       []
     } -> services_of
+    if reflect.kind(S) == "struct" {
+      reflect.fields(S) >> for f { if reflect.name(f.type) == "fn(Request): Result[{type_name}, Response]" { f } }
+    } else {
+      []
+    } -> makers_of
     if type_name == "Request" {
       request
     } else "{pattern}/" >> strings.contains(":{p.name}/") || "{pattern}/" >> strings.contains("*{p.name}/") {
@@ -1155,6 +1183,9 @@ fn respond[S, F](services: S, request: Request, comptime pattern: string, compti
       }
     } else services_of >> length > 0 {
       services >> reflect.get(services_of >> std.lists.first)
+    } else makers_of >> length > 0 {
+      services >> reflect.get(makers_of >> std.lists.first) -> make
+      make(request)?
     } else reflect.implements(p.type, FromRequest) {
       from_request(request)?
     } else type_name == "int" {
