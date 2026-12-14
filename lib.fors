@@ -1053,6 +1053,15 @@ fn split_all(text: string, separator: string): [string] {
   parts >> push(text >> slice(start..(cs >> length)))
 }
 
+# The API with a plain handler answering the pattern's requests, whatever
+# their method, as `http.route` routes them: for a handler made elsewhere,
+# such as tull's (`app >> sluss.mount("/auth/*rest", tull.handler(auth))`)
+# or one serving files. Inside a group the pattern is under its prefix.
+# These requests aren't in the OpenAPI document.
+pub fn mount[S](app: App[S], pattern: string, handler: Handler): App[S] {
+  app with(router: app.router >> http.route(app.prefix ++ pattern, handler))
+}
+
 # The API with middleware around it (`http.logged`, or
 # `fn(h) { h >> http.cors(["*"]) }`), the first added outermost.
 pub fn wrap[S](app: App[S], middleware: fn(Handler): Handler): App[S] {

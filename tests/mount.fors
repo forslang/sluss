@@ -1,0 +1,35 @@
+# Plain handlers mounted beside the routes.
+
+use pkg.sluss
+use std.http
+use std.http.{Request, Response}
+
+fn hello(): string { "hello" }
+
+fn echo(request: Request): Response { "{request.method >> http.method_name} {request.path}" >> http.text }
+
+fn api(): http.Handler {
+  sluss.app(none)
+    >> sluss.get("/hello", hello)
+    >> sluss.mount("/files/*rest", echo)
+    >> sluss.group("/v1", fn(v1) { v1 >> sluss.mount("/raw", echo) })
+    >> sluss.base_path("/api")
+    >> sluss.handler
+}
+
+fn ask(method: http.Method, target: string): string {
+  api() -> handler
+  http.request(method, target) >> handler -> response
+  "{response.status} {response.body >> std.binary.to_text ?? ""}"
+}
+
+test "a mounted handler answers its pattern, whatever the method" {
+  ask(http.Get, "/api/files/a/b.txt") >> assert_eq("200 GET /files/a/b.txt")
+  ask(http.Post, "/api/files/x") >> assert_eq("200 POST /files/x")
+  ask(http.Get, "/api/hello") >> assert_eq("200 \"hello\"")
+}
+
+test "inside a group, under its prefix" {
+  ask(http.Delete, "/api/v1/raw") >> assert_eq("200 DELETE /v1/raw")
+  ask(http.Get, "/api/raw") >> then s { s >> std.strings.starts_with("404") } >> assert
+}

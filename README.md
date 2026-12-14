@@ -338,6 +338,17 @@ group's middleware wraps only its own routes, groups nest, and in the OpenAPI do
 group's routes are tagged with the last plain part of its prefix (`users` above; a nested
 group's own prefix wins).
 
+## Mounting a handler
+
+`sluss.mount(pattern, handler)` routes a pattern's requests, whatever their method, to a plain
+`http.Handler` made elsewhere: an authentication handler, or one serving files.
+
+```fors
+app >> sluss.mount("/auth/*rest", tull.handler(auth))
+```
+
+Inside a group the pattern is under its prefix. These requests aren't in the OpenAPI document.
+
 ## Middleware and tests
 
 `sluss.wrap` takes any `fn(http.Handler): http.Handler`, such as `http.logged`. Middleware
