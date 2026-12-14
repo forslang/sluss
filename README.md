@@ -238,6 +238,28 @@ fields are ints, floats, text or bools, optional or not; anything else is a comp
 elsewhere, as behind a proxy or in a container, give the address:
 `app >> sluss.serve_on(http.Server(port: 8080, host: "0.0.0.0"))`.
 
+### Under a base path
+
+Behind a proxy that sends only `/api/…` to the API, serve the whole API under that path:
+
+```fors
+env.get("BASE_PATH") ?? "" -> base
+
+sluss.app(services)
+  >> sluss.group("/v1", fn(v1) { v1 >> sluss.get("/users/:id", get_user) })
+  >> sluss.with_openapi("/openapi.json", "Users", "1.0")
+  >> sluss.with_docs("/docs")
+  >> sluss.base_path(base)
+  >> sluss.serve_on(http.Server(port: 8080, host: "0.0.0.0"))
+```
+
+With `BASE_PATH=/api`, `/api/v1/users/7` reaches the route `/v1/users/:id`, the document is at
+`/api/openapi.json` and the docs page at `/api/docs`, loading the document from there. The
+document lists `/api` as its server and keeps its paths as the routes are written
+(`/v1/users/{id}`), so the docs page's requests go to the right place. Anything outside `/api`
+is a 404. Middleware sees the full path. Without the variable, or with `""` or `/`, the API is
+at the root, as tests usually call it.
+
 ## OpenAPI
 
 The routes describe themselves: `app >> sluss.openapi("Users", "1.0")` gives an OpenAPI

@@ -1,0 +1,65 @@
+# An app served under a base path, as behind a proxy routing one path to it.
+
+use pkg.sluss
+use std.http
+use std.http.{Request, Response}
+use std.json
+
+fn hello(name: string): string { "hello {name}" }
+
+fn root(): string { "root" }
+
+fn api(base: string): http.Handler {
+  sluss.app(none)
+    >> sluss.group("/v1", fn(v1) { v1 >> sluss.get("/hello/:name", hello) })
+    >> sluss.get("/", root)
+    >> sluss.with_openapi("/openapi.json", "Test", "1.0")
+    >> sluss.with_docs("/docs")
+    >> sluss.base_path(base)
+    >> sluss.handler
+}
+
+fn ask(handler: http.Handler, target: string): Response { http.request(http.Get, target) >> handler }
+
+fn body(response: Response): string { response.body >> std.binary.to_text ?? "" }
+
+test "routes are under the base path" {
+  api("/api") -> handler
+  handler >> ask("/api/v1/hello/ada") >> body >> assert_eq("\"hello ada\"")
+  handler >> ask("/api") >> body >> assert_eq("\"root\"")
+  handler >> ask("/api/") >> body >> assert_eq("\"root\"")
+}
+
+test "requests outside the base path are 404" {
+  api("/api") -> handler
+  handler >> ask("/v1/hello/ada") -> outside
+  outside.status >> assert_eq(404)
+  handler >> ask("/apiv1/hello/ada") -> joined
+  joined.status >> assert_eq(404)
+}
+
+test "the document lists the base path as its server, its paths as written" {
+  api("/api") >> ask("/api/openapi.json") >> body >> json.parse ?? json.Null -> document
+  document >> json.field("servers") ?>> json.item(0) ?>> json.field("url") ?>> json.as_text >> assert_eq("/api")
+  document >> json.field("paths") ?>> json.field(r"/v1/hello/{name}") -> path
+  (path != none) >> assert
+}
+
+test "the docs page loads the document from under the base path" {
+  api("/api") >> ask("/api/docs") >> body -> page
+  page >> std.strings.contains("url: \"/api/openapi.json\"") >> assert
+}
+
+test "an empty or root base path serves at the root, without servers" {
+  ["", "/", " "] >> for base {
+    api(base) -> handler
+    handler >> ask("/v1/hello/ada") >> body >> assert_eq("\"hello ada\"")
+    handler >> ask("/openapi.json") >> body >> json.parse ?? json.Null -> document
+    document >> json.field("servers") >> assert_eq(none)
+  }
+}
+
+test "a base path is written with one slash in front and none at the end" {
+  api("api/") >> ask("/api/v1/hello/ada") >> body >> assert_eq("\"hello ada\"")
+  api("/a/b/") >> ask("/a/b/v1/hello/ada") >> body >> assert_eq("\"hello ada\"")
+}

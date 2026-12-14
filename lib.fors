@@ -131,6 +131,8 @@ pub struct App[S] {
   # inside a group: its prefix, and the tag its routes get
   prefix: string = ""
   tag: string? = none
+  # the path the whole API is served under (see base_path), "" for the root
+  base: string = ""
 }
 
 # Where to serve the OpenAPI document, and its title and version.
@@ -694,6 +696,7 @@ pub fn openapi[S](app: App[S], title: string, version: string): Json {
   [
     ("openapi", Text("3.1.0")),
     ("info", std.json.object_of([("title", Text(title)), ("version", Text(version))])),
+  ] ++ (if app.base != "" { [("servers", Array([std.json.object_of([("url", Text(app.base))])]))] } else { [] }) ++ [
     ("paths", paths >> std.maps.entries >> for (path, methods) { (path, Object(methods)) } >> std.json.object_of),
     ("components", all_components >> std.json.object_of),
   ] >> std.json.object_of
@@ -708,6 +711,18 @@ fn scheme_json(auth: Auth): Json {
     Header { [("type", Text("apiKey")), ("in", Text("header")), ("name", Text(name))] }
     Cookie { [("type", Text("apiKey")), ("in", Text("cookie")), ("name", Text(name))] }
   } >> std.json.object_of
+}
+
+# The API served under a path (`"/api"`), as behind a proxy that sends it
+# only the requests under that path: every route, the OpenAPI document and
+# the docs page are under it, `/api/v1/users` reaching the route
+# `/v1/users`, and the document lists the path as its server, so its paths
+# stay as the routes are written. Requests outside it are answered 404. The
+# path may come from the environment when the program starts; "" or "/"
+# serves the API at the root.
+pub fn base_path[S](app: App[S], path: string): App[S] {
+  path >> strings.trim >> strings.split("/") >> for segment { if segment != "" { segment } } -> segments
+  app with(base: if segments == [] { "" } else { "/" ++ (segments >> strings.join("/")) })
 }
 
 # The API with its OpenAPI document served at the path (`"/openapi.json"`),
@@ -1061,12 +1076,12 @@ pub fn handler[S](app: App[S]): Handler {
   app.docs >> std.lists.fold(with_documents, fn(router, page) {
     if shown -> document {
       router >> http.route("GET {page}", fn(_request) {
-        docs_page(document.title, document.path) >> http.with_header("cache-control", "no-cache")
+        docs_page(document.title, app.base ++ document.path) >> http.with_header("cache-control", "no-cache")
       })
     } else {
       router
     }
-  }) >> http.handler >> as_problems -> inner
+  }) >> http.handler >> under(app.base) >> as_problems -> inner
   app.wrappers >> std.lists.reverse -> outermost_last
   inner -> mut wrapped
   outermost_last >> for middleware { wrapped >> middleware => wrapped }
@@ -1401,6 +1416,23 @@ fn as_problem(response: Response): Response {
 
 # The handler, its errors answered as problems, and a crash inside it as a
 # 500 whose details go to stderr only.
+# The handler for the requests under the base path, given them with the
+# base taken off (`/api/v1/users` as `/v1/users`, `/api` as `/`); any other
+# request is a 404.
+fn under(inner: Handler, base: string): Handler {
+  if base == "" { return inner }
+  base >> strings.split("/") >> for segment { if segment != "" { segment } } -> base_segments
+  fn(request) {
+    if request.path == base || request.path >> strings.starts_with(base ++ "/") {
+      request.path >> slice((base >> length)..) -> rest
+      request with(path: if rest == "" { "/" } else { rest },
+        segments: request.segments >> std.lists.drop(base_segments >> length)) >> inner
+    } else {
+      http.not_found()
+    }
+  }
+}
+
 fn as_problems(inner: Handler): Handler {
   fn(request) {
     fn() { request >> inner } >> panics.recover >> match {
