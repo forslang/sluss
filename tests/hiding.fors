@@ -1,0 +1,135 @@
+# Routes left out of the OpenAPI document, the tags routes get, and answers
+# of one status said together.
+
+use pkg.sluss
+use std.http
+use std.http.{Request, Response}
+use std.json
+use std.json.{Json}
+use std.strings
+
+@sluss.Auth(scheme: sluss.Bearer)
+struct Student: json.Jsonable { name: string }
+
+@sluss.Auth(scheme: sluss.Header, name: "X-Admin-Key")
+struct Admin: json.Jsonable { name: string }
+
+struct Secret: json.Jsonable { value: string }
+struct Forecast: json.Jsonable { place: string }
+
+enum Failure: json.Jsonable { Missing, CrossSite }
+
+impl sluss.Problem for Failure {
+  fn status(f: Failure): int { f >> match { Missing { 404 } CrossSite { 403 } } }
+}
+
+struct Services {
+  student: fn(Request): Result[Student, Response]
+  admin: fn(Request): Result[Admin, Response]
+}
+
+fn services(): Services {
+  Services(
+    student: fn(request) { Ok(Student(name: "Ada")) },
+    admin: fn(request) { Ok(Admin(name: "root")) },
+  )
+}
+
+fn forecast(place: string, who: Student): Forecast { Forecast(place: place) }
+
+@sluss.Doc(hidden: true)
+fn secret(who: Admin): Secret { Secret(value: "s3cret") }
+
+fn users(who: Admin): [string] { ["ada"] }
+
+fn stats(who: Admin): int { 3 }
+
+@sluss.Doc(tags: ["keys"])
+fn keys(who: Student): [string] { [] }
+
+@sluss.Doc(tags: ["keys", "dashboard", "keys"])
+fn key(id: int, who: Student): string { "k{id}" }
+
+@sluss.Doc(responses: [403: "the key belongs to someone else", 429: "too many requests"])
+fn revoke(id: int, who: Student): Result[none, Failure] {
+  if id == 0 { return Err(CrossSite) }
+  Ok(none)
+}
+
+fn api(): sluss.App[Services] {
+  sluss.app(services())
+    >> sluss.get("/forecast/:place", forecast)
+    >> sluss.get("/secret", secret)
+    >> sluss.group("/v1", fn(v1) {
+      v1
+        >> sluss.get("/keys", keys)
+        >> sluss.get("/keys/:id", key)
+        >> sluss.delete("/keys/:id", revoke)
+        >> sluss.group("/admin", fn(admin) {
+          admin
+            >> sluss.get("/users", users)
+            >> sluss.group("/stats", fn(more) { more >> sluss.get("", stats) })
+            # wherever it stands, the whole group is hidden
+            >> sluss.hidden
+        })
+    })
+}
+
+fn at(doc: Json, keys: [string]): string {
+  doc -> mut here
+  keys >> for key {
+    here >> json.field(key) ?? return "-" => here
+  }
+  here >> json.stringify
+}
+
+fn get(target: string): Response {
+  api() >> sluss.handler -> handler
+  http.request(http.Get, target) >> handler
+}
+
+test "a hidden route or group is left out of the document" {
+  api() >> sluss.openapi("Weather", "1") -> doc
+  doc >> at(["paths", r"/forecast/{place}", "get", "operationId"]) >> assert_eq("\"forecast\"")
+  doc >> at(["paths", "/secret"]) >> assert_eq("-")
+  doc >> at(["paths", "/v1/admin/users"]) >> assert_eq("-")
+  doc >> at(["paths", "/v1/admin/stats"]) >> assert_eq("-")
+  doc >> at(["paths", "/v1/keys", "get", "operationId"]) >> assert_eq("\"keys\"")
+  # what only hidden routes use isn't in it either
+  doc >> at(["components", "schemas", "Secret"]) >> assert_eq("-")
+  doc >> at(["components", "securitySchemes", "Admin"]) >> assert_eq("-")
+  doc >> at(["components", "securitySchemes", "Student", "scheme"]) >> assert_eq("\"bearer\"")
+}
+
+test "a hidden route is still answered" {
+  get("/secret").status >> assert_eq(200)
+  get("/v1/admin/users").status >> assert_eq(200)
+  get("/v1/admin/stats") -> stats
+  stats.status >> assert_eq(200)
+  stats.body >> std.binary.to_text ?? "" >> assert_eq("3")
+}
+
+test "the docs page doesn't start on a hidden route's scheme" {
+  api() >> sluss.with_docs("/docs") >> sluss.handler -> handler
+  http.request(http.Get, "/docs") >> handler -> page
+  page.body >> std.binary.to_text ?? "" -> html
+  (html >> strings.contains("\"preferredSecurityScheme\":[\"Student\"]")) >> assert
+  (html >> strings.contains("Admin")) >> assert_eq(false)
+}
+
+test "a route's tags are in place of its group's, each once" {
+  api() >> sluss.openapi("Weather", "1") -> doc
+  doc >> at(["paths", "/v1/keys", "get", "tags"]) >> assert_eq("[\"keys\"]")
+  doc >> at(["paths", r"/v1/keys/{id}", "get", "tags"]) >> assert_eq("[\"keys\",\"dashboard\"]")
+  doc >> at(["paths", r"/v1/keys/{id}", "delete", "tags"]) >> assert_eq("[\"v1\"]")
+  doc >> at(["paths", r"/forecast/{place}", "get", "tags"]) >> assert_eq("[]")
+}
+
+test "what a Doc says of a status an error is answered with is kept" {
+  api() >> sluss.openapi("Weather", "1") -> doc
+  ["paths", r"/v1/keys/{id}", "delete", "responses"] -> responses
+  doc >> at(responses ++ ["403", "description"]) >> assert_eq("\"Forbidden (CrossSite); the key belongs to someone else\"")
+  (doc >> at(responses ++ ["403", "content"]) >> strings.contains("#/components/schemas/Failure")) >> assert
+  doc >> at(responses ++ ["429", "description"]) >> assert_eq("\"too many requests\"")
+  doc >> at(responses ++ ["404", "description"]) >> assert_eq("\"Not Found (Missing)\"")
+}

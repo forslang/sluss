@@ -337,8 +337,9 @@ checking the request is still `from_request`'s work.
 
 `@sluss.Doc` also says what the document can't see by itself: `errors` lists the cases of
 the handler's error enum it can actually fail with (every case without it; a name that isn't
-a case is a compile error at the route), and `headers` the headers its answer has, each with
-what it says:
+a case is a compile error at the route, and so is `errors` on a handler whose error isn't such
+an enum, or that returns no `Result`: say its answers with `responses`), and `headers` the
+headers its answer has, each with what it says:
 
 ```fors fragment
 @sluss.Doc(errors: ["NotFound"], headers: ["x-total-count": "how many items there are in all"])
@@ -349,9 +350,31 @@ The rest of what it can say: `status` is the status it succeeds with when it set
 (`@sluss.Doc(status: 201)` beside `sluss.with_status(201)`; 204 for `none` and 200 otherwise),
 `responses` adds answers sluss can't see, each a status with what it means, answered as a
 problem (`responses: [403: "the key can't do this"]`, from a `FromRequest`), and `tags` gives
-the route tags beside its group's, for a route outside any group. A response is described by
-its status's reason ("OK", "Created", "No Content"), an error with the cases answered with it:
-"Not Found (not_found)".
+the route tags in place of its group's (each once). A response is described by its status's
+reason ("OK", "Created", "No Content"), an error with the cases answered with it: "Not Found
+(not_found)"; what `responses` says of the same status follows: "Forbidden (cross_site); the
+key can't do this".
+
+### Leaving routes out
+
+A route the document's readers shouldn't see (an admin's, or one only your own front end
+calls) can be left out of the document and the docs page: `@sluss.Doc(hidden: true)` for one
+route, `sluss.hidden` for a whole group, wherever in the group it stands:
+
+```fors fragment
+sluss.app(services)
+  >> sluss.group("/v1", fn(v1) {
+    v1
+      >> sluss.get("/forecast", forecast)
+      >> sluss.group("/admin", fn(admin) {
+        admin >> sluss.hidden >> sluss.get("/users", list_users) >> sluss.delete("/users/:id", remove_user)
+      })
+  })
+```
+
+The types and `@sluss.Auth` schemes only hidden routes use are left out too. Hidden routes are
+still answered: this keeps them out of what readers see, it doesn't keep anyone from calling
+them, which their `FromRequest` types still have to.
 
 ## Route groups
 
@@ -372,7 +395,7 @@ sluss.app(services)
 A wildcard in the prefix is a parameter like any other (`user: int` in `list_posts`), the
 group's middleware wraps only its own routes, groups nest, and in the OpenAPI document a
 group's routes are tagged with the last plain part of its prefix (`users` above; a nested
-group's own prefix wins).
+group's own prefix wins, and a route's own `tags` win over both).
 
 ## Mounting a handler
 

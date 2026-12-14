@@ -134,9 +134,11 @@ pub struct App[S] {
   documents: [OpenApi] = []
   # where to serve a docs page for the OpenAPI document
   docs: [string] = []
-  # inside a group: its prefix, and the tag its routes get
+  # inside a group: its prefix, the tag its routes get, and whether they
+  # are left out of the document (see hidden)
   prefix: string = ""
   tag: string? = none
+  hidden: bool = false
   # the path the whole API is served under (see base_path), "" for the root
   base: string = ""
 }
@@ -158,6 +160,8 @@ pub struct Operation {
   deprecated: bool = false
   # the Auth of the FromRequest types it takes, by type name
   security: [(string, Auth)] = []
+  # left out of the document (see Doc)
+  hidden: bool = false
 }
 
 # Written before a handler, what the OpenAPI document says about its
@@ -181,8 +185,11 @@ pub struct Doc {
   # other answers it can give that sluss can't see (a FromRequest's 403),
   # each a status with what it means, answered as a problem
   responses: [int: string] = [:]
-  # the tags its route has in the document, beside its group's
+  # the tags its route has in the document, in place of its group's
   tags: [string] = []
+  # whether the route is left out of the document (and the docs page): it is
+  # still answered, but nobody reading the document learns of it
+  hidden: bool = false
 }
 
 # A handler's answer with more than its value: another status than 200,
@@ -318,21 +325,42 @@ pub fn on[S, F](app: App[S], comptime method: string, comptime pattern: string, 
     params: described.params >> for p {
       if p.place == "query" && from_prefix >> has(p.name) { p with(place: "path", required: true) } else { p }
     },
-    tags: (if app.tag -> tag { [tag] } else { [] }) ++ described.tags,
+    tags: if described.tags != [] { described.tags >> distinct } else { if app.tag -> tag { [tag] } else { [] } },
   ) -> operation
   app with(
     router: app.router >> http.route("{method} {path}", fn(request) {
       respond(services, request, pattern, handler) >> http.either
     }),
-    operations: app.operations >> push(operation),
+    operations: if operation.hidden { app.operations } else { app.operations >> push(operation) },
   )
+}
+
+# The texts, each once, in their first places.
+fn distinct(texts: [string]): [string] {
+  texts >> std.lists.fold([], fn(kept, t) { if kept >> has(t) { kept } else { kept >> push(t) } })
+}
+
+# The routes of the group, left out of the OpenAPI document and the docs
+# page, wherever in the group this stands. They are still answered: this
+# hides routes from those reading the document (an admin's routes from an
+# API's users), it doesn't keep anyone from calling them.
+#
+#     >> sluss.group("/admin", fn(admin) {
+#       admin >> sluss.hidden >> sluss.get("/users", list_users)
+#     })
+pub fn hidden[S](app: App[S]): App[S] { app with(hidden: true) }
+
+# The operations the document describes: none when the app is hidden.
+fn documented[S](app: App[S]): [Operation] {
+  if app.hidden { [] } else { app.operations }
 }
 
 # Routes under a prefix (`"/todos"`, or `"/users/:id"` with a wildcard a
 # handler can take): the routes `routes` adds are answered at the prefix
 # followed by their own pattern (`""` for the prefix itself), middleware
 # it adds with `wrap` applies to them only, wherever it is added, and the
-# OpenAPI document tags them with the prefix's last plain segment.
+# OpenAPI document tags them with the prefix's last plain segment (a route's
+# own `tags` in its place); `hidden` leaves them out of it.
 #
 #     sluss.app(services)
 #       >> sluss.group("/todos", fn(todos) {
@@ -349,7 +377,7 @@ pub fn group[S](app: App[S], prefix: string, routes: fn(App[S]): App[S]): App[S]
     outermost_last >> for middleware { wrapped >> middleware => wrapped }
     router >> http.route(route.pattern, wrapped)
   }) -> merged
-  app with(router: merged, operations: app.operations ++ inner.operations, documents: app.documents ++ inner.documents, docs: app.docs ++ inner.docs)
+  app with(router: merged, operations: app.operations ++ (inner >> documented), documents: app.documents ++ inner.documents, docs: app.docs ++ inner.docs)
 }
 
 # The names of a pattern's wildcards (`/users/:id` gives `id`).
@@ -474,6 +502,10 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
         }
       }
     } else {
+      if doc.errors != none {
+        reflect.compile_error("'{reflect.name(handler)}' says which errors it fails with, but {reflect.name(failure)} isn't "
+          ++ "a plain enum with a sluss.Problem impl, whose cases sluss could describe; say its answers with `responses`")
+      }
       [ResponseInfo(status: "default", description: "an error", type_name: reflect.name(failure), problem: true)]
     } -> failures
     reflect.name(succeeded) -> succeeded_name
@@ -490,6 +522,10 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
   } else {
     [success(doc.status, "200", returned_name, doc.headers)]
   } -> succeeded_or_failed
+  if returned_name != "Result" && doc.errors != none {
+    reflect.compile_error("'{reflect.name(handler)}' says which errors it fails with, but doesn't return a Result; "
+      ++ "say its answers with `responses`")
+  }
   doc.responses >> std.maps.entries >> for (code, said) {
     ResponseInfo(status: "{code}", description: said, problem: true)
   } -> others
@@ -525,6 +561,7 @@ fn describe[S, F](_services: S, comptime method: string, comptime pattern: strin
     summary: doc.summary,
     description: doc.description,
     deprecated: doc.deprecated,
+    hidden: doc.hidden,
     security: security,
     params: params,
     responses: responses,
@@ -696,17 +733,18 @@ fn info_of(comptime t: type): TypeInfo {
 # parameters, bodies and responses, and the structs and enums they use as
 # schemas, all the way down.
 pub fn openapi[S](app: App[S], title: string, version: string): Json {
-  app.operations >> for o { o.types } >> std.lists.flatten -> all_types
+  app >> documented -> operations
+  operations >> for o { o.types } >> std.lists.flatten -> all_types
   all_types >> for t { (t.name, t) } >> std.maps.from_entries -> types
   types >> std.maps.keys >> std.sets.from_list -> described
 
   [:] -> mut paths: [string: [string: Json]]
-  app.operations >> for o {
+  operations >> for o {
     paths >> get_or(o.path, [:]) >> set(o.method >> strings.lower, o >> operation_json(described)) -> methods
     paths >> set(o.path, methods) => paths
   }
 
-  app.operations >> for o { o.security } >> std.lists.flatten >> std.maps.from_entries -> schemes
+  operations >> for o { o.security } >> std.lists.flatten >> std.maps.from_entries -> schemes
   [("schemas", types >> std.maps.values >> for t { (t.name, t >> type_schema(described)) } >> push(("Problem", problem_schema()))
       >> std.json.object_of)] -> components
   if schemes != [:] {
@@ -838,14 +876,16 @@ fn operation_json(operation: Operation, described: Set[string]): Json {
   [:] -> mut by_status: [string: [ResponseInfo]]
   responses >> for r { by_status >> set(r.status, (by_status >> get_or(r.status, [])) >> push(r)) => by_status }
   by_status >> std.maps.entries >> for (status, all) {
-    all >> std.lists.first ?? ResponseInfo(status: status, description: "") -> first
-    # the status's reason with the error cases answered with it
+    # the one saying what the answer holds first
+    all >> std.lists.first ?? ResponseInfo(status: status, description: "") -> any
+    all >> std.lists.find(fn(r) { r.type_name != none }) ?? any -> first
+    # the status's reason with the error cases answered with it, and what
+    # the others say
     all >> for r { if r.case -> c { c } } -> cases
-    if cases != [] {
-      "{first.description} ({cases >> strings.join(", ")})"
-    } else {
-      all >> for r { r.description } >> strings.join(", ")
-    } -> said
+    all >> std.lists.find(fn(r) { r.case != none }) -> a_case
+    all >> for r { if r.case == none { r.description } } -> others
+    if a_case -> c { ["{c.description} ({cases >> strings.join(", ")})"] } else { [] } -> with_cases
+    with_cases ++ others >> strings.join("; ") -> said
     [("description", Text(said))] ++
       (if first.headers != [:] {
       [("headers", first.headers >> std.maps.entries >> for (name, said) {
@@ -1116,7 +1156,7 @@ pub fn handler[S](app: App[S]): Handler {
   }) -> with_documents
   # the schemes the page starts with: those a reader pastes something
   # into; a cookie the browser sends on its own
-  app.operations >> for o { o.security } >> std.lists.flatten >> std.maps.from_entries >> std.maps.entries
+  app >> documented >> for o { o.security } >> std.lists.flatten >> std.maps.from_entries >> std.maps.entries
     >> for (name, auth) { if auth.scheme != Cookie { name } } -> preferred
   app.docs >> std.lists.fold(with_documents, fn(router, page) {
     if shown -> document {
