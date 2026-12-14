@@ -47,7 +47,7 @@ test "the document lists the base path as its server, its paths as written" {
 
 test "the docs page loads the document from under the base path" {
   api("/api") >> ask("/api/docs") >> body -> page
-  page >> std.strings.contains("url: \"/api/openapi.json\"") >> assert
+  page >> std.strings.contains("\"url\":\"/api/openapi.json\"") >> assert
 }
 
 test "an empty or root base path serves at the root, without servers" {

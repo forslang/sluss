@@ -758,15 +758,24 @@ pub fn with_openapi[S](app: App[S], path: string, title: string, version: string
 # The API with a page at the path (`"/docs"`) showing its OpenAPI document
 # with Scalar's API reference, loaded from jsDelivr: the document
 # `with_openapi` serves, or, without one, a document served at the page's
-# path followed by `/openapi.json`.
+# path followed by `/openapi.json`. Its authentication starts on the
+# schemes the routes' `@sluss.Auth` types use that a reader pastes something
+# into (a bearer token, basic credentials, a header), so trying a route
+# asks only for the key; a cookie is left to the browser, which sends it.
 pub fn with_docs[S](app: App[S], path: string): App[S] {
   app with(docs: app.docs >> push(path))
 }
 
-# The docs page for the document at the address.
-fn docs_page(title: string, document: string): Response {
+# The docs page for the document at the address, its authentication
+# starting on the preferred schemes.
+fn docs_page(title: string, document: string, preferred: [string]): Response {
   # a JSON string is a JavaScript string; `</` would end the script
-  Text(document) >> std.json.stringify >> strings.replace("</", "<\\/") -> url
+  [("url", Text(document)), ("showDeveloperTools", Text("never"))] ++
+    (if preferred != [] {
+      [("authentication", std.json.object_of([("preferredSecurityScheme", Array(preferred >> std.lists.map(Text)))]))]
+    } else {
+      []
+    }) >> std.json.object_of >> std.json.stringify >> strings.replace("</", "<\\/") -> options
   """
   <!doctype html>
   <html>
@@ -778,7 +787,7 @@ fn docs_page(title: string, document: string): Response {
     <body>
       <div id="app"></div>
       <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
-      <script>Scalar.createApiReference('#app', \{ url: {url}, showDeveloperTools: 'never' })</script>
+      <script>Scalar.createApiReference('#app', {options})</script>
     </body>
   </html>
   """ >> http.html
@@ -1105,10 +1114,14 @@ pub fn handler[S](app: App[S]): Handler {
     # never kept by a browser: the document changes with the program
     router >> http.route("GET {wanted.path}", fn(_request) { document >> http.json >> http.with_header("cache-control", "no-cache") })
   }) -> with_documents
+  # the schemes the page starts with: those a reader pastes something
+  # into; a cookie the browser sends on its own
+  app.operations >> for o { o.security } >> std.lists.flatten >> std.maps.from_entries >> std.maps.entries
+    >> for (name, auth) { if auth.scheme != Cookie { name } } -> preferred
   app.docs >> std.lists.fold(with_documents, fn(router, page) {
     if shown -> document {
       router >> http.route("GET {page}", fn(_request) {
-        docs_page(document.title, app.base ++ document.path) >> http.with_header("cache-control", "no-cache")
+        docs_page(document.title, app.base ++ document.path, preferred) >> http.with_header("cache-control", "no-cache")
       })
     } else {
       router

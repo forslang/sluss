@@ -71,3 +71,29 @@ test "its Auth marks the route in the OpenAPI document" {
   (document >> std.strings.contains("X-Key")) >> assert
   (document >> std.strings.contains("\"401\"")) >> assert
 }
+
+@sluss.Auth(scheme: sluss.Cookie, name: "session")
+struct Visitor: json.Jsonable { name: string }
+
+struct Both {
+  caller: fn(Request): Result[Caller, Response]
+  visitor: fn(Request): Result[Visitor, Response]
+}
+
+fn visit(visitor: Visitor): string { visitor.name }
+
+fn caller_name(caller: Caller): string { caller.name }
+
+fn docs_of(app: sluss.App[Both]): string {
+  app >> sluss.with_docs("/docs") >> sluss.handler -> handler
+  http.request(http.Get, "/docs") >> handler -> page
+  page.body >> std.binary.to_text ?? ""
+}
+
+test "the docs page starts on the schemes a reader pastes a key into" {
+  Both(caller: fn(_r) { Err(sluss.problem(401, none)) }, visitor: fn(_r) { Err(sluss.problem(401, none)) }) -> both
+  sluss.app(both) >> sluss.get("/whoami", caller_name) >> sluss.get("/visit", visit) >> docs_of -> page
+  (page >> std.strings.contains("\"authentication\":\{\"preferredSecurityScheme\":[\"Caller\"]}")) >> assert
+  sluss.app(both) >> sluss.get("/visit", visit) >> docs_of -> cookie_only
+  (cookie_only >> std.strings.contains("authentication")) >> assert_eq(false)
+}

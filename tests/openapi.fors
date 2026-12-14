@@ -194,7 +194,7 @@ test "with_docs serves a page showing the document" {
   page.headers >> get("content-type") >> assert_eq("text/html; charset=utf-8")
   page >> body_of -> html
   html >> std.strings.contains("<title>Items &lt;&amp;&gt;</title>") >> assert
-  html >> std.strings.contains("url: \"/spec.json\"") >> assert
+  html >> std.strings.contains("\"url\":\"/spec.json\"") >> assert
   std.http.request(std.http.Get, "/spec.json") >> app -> spec
   spec.status >> assert_eq(200)
   # never kept by a browser, so a restarted server's document shows
@@ -205,7 +205,7 @@ test "with_docs serves a page showing the document" {
 test "with_docs without with_openapi serves a document beside the page" {
   sluss.app(Services(store: Store())) >> sluss.get("/items/:id", item) >> sluss.with_docs("/docs")
     >> sluss.handler -> app
-  std.http.request(std.http.Get, "/docs") >> app >> body_of >> std.strings.contains("url: \"/docs/openapi.json\"")
+  std.http.request(std.http.Get, "/docs") >> app >> body_of >> std.strings.contains("\"url\":\"/docs/openapi.json\"")
     >> assert
   std.http.request(std.http.Get, "/docs/openapi.json") >> app -> spec
   spec.status >> assert_eq(200)

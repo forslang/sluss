@@ -309,6 +309,10 @@ loads Scalar from jsDelivr, so the browser needs to reach it. It shows the docum
 `with_openapi` serves, or, without one, a document served at `/docs/openapi.json`. Both are
 served with `cache-control: no-cache`, so a restarted server's document is the one shown.
 
+The page's authentication starts on the schemes the routes' `@sluss.Auth` types use that a
+reader pastes something into (a bearer token, basic credentials, a header), so trying a route
+asks only for the key. A cookie scheme isn't chosen: the browser sends the cookie itself.
+
 Types inside others (a field's type, a list's items, a case's values) are components too,
 all the way down. `std.time`'s types are described as the JSON they write: a `Timestamp` as a
 `date-time` string, a `Date` as a `date`, a `Time` and a `DateTime` as strings, a `Duration`
